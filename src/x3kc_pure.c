@@ -49,6 +49,31 @@ x3kc_map_grant(int kc_result)
     }
 }
 
+const char *
+x3kc_login_reply(enum x3kc_result res)
+{
+    switch (res) {
+    case X3KC_OK:
+    case X3KC_BAD_PASSWORD:
+        return NULL;
+    case X3KC_DISABLED:
+        return "NSMSG_KC_DISABLED";
+    case X3KC_NOT_SET_UP:
+        return "NSMSG_KC_NOT_SET_UP";
+    case X3KC_BUSY:
+        return "NSMSG_KC_BUSY";
+    case X3KC_UNREACHABLE:
+    default:
+        return "NSMSG_KC_FAIL";
+    }
+}
+
+int
+x3kc_failed_password(enum x3kc_result res)
+{
+    return res == X3KC_BAD_PASSWORD;
+}
+
 enum x3kc_result
 x3kc_map_write(int kc_result)
 {

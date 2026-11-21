@@ -1717,11 +1717,53 @@ static CMD_FUNC(cmd_nick)
     return 1;
 }
 
+/* Where a login-on-connect answer goes: the asking server, by numeric (it
+ * may split before a Keycloak answer comes), and the ircd's cookie for the
+ * connection. */
+struct loc_reply_to {
+    char server[COMBO_NUMERIC_LEN + 1];
+    char *cookie;
+    char *nick;                 /* AC C only: for the debug line it always wrote */
+};
+
+static struct loc_reply_to *
+loc_reply_new(struct server *server, const char *cookie, const char *nick)
+{
+    struct loc_reply_to *to = calloc(1, sizeof(*to));
+
+    safestrncpy(to->server, server->numeric, sizeof(to->server));
+    to->cookie = strdup(cookie);
+    to->nick = nick ? strdup(nick) : NULL;
+    return to;
+}
+
+/* loc_auth_async()'s answer: AC A or AC D, exactly once per AC C/H/S.  The
+ * legacy ircd waits LOC_TIMEOUT (3 s by default) for it. */
+static void
+loc_reply(struct handle_info *hi, void *data)
+{
+    struct loc_reply_to *to = data;
+
+    if (!GetServerN(to->server)) {
+        log_module(MAIN_LOG, LOG_DEBUG, "loc_auth: server %s left before the answer", to->server);
+    } else if (hi) {
+        /* Return a AC A */
+        putsock("%s " P10_ACCOUNT " %s A %s "FMT_TIME_T, self->numeric, to->server, to->cookie, hi->registered);
+        if (to->nick)
+            log_module(MAIN_LOG, LOG_DEBUG, "loc_auth: %s\n", to->nick);
+    } else {
+        /* Return a AC D */
+        putsock("%s " P10_ACCOUNT " %s D %s", self->numeric, to->server, to->cookie);
+    }
+    free(to->cookie);
+    free(to->nick);
+    free(to);
+}
+
 static CMD_FUNC(cmd_account)
 {
     struct userNode *user;
     struct server *server;
-    struct handle_info *hi;
 
     if ((argc < 3) || !origin || !(server = GetServerH(origin)))
         return 0; /* Origin must be server. */
@@ -1736,46 +1778,17 @@ static CMD_FUNC(cmd_account)
     
     if(!strcmp(argv[2],"C"))
     {
-        if((hi = loc_auth(NULL, argv[4], argv[5], NULL)))
-        {
-            /* Return a AC A */
-            putsock("%s " P10_ACCOUNT " %s A %s "FMT_TIME_T, self->numeric, server->numeric , argv[3], hi->registered);
-
-			log_module(MAIN_LOG, LOG_DEBUG, "loc_auth: %s\n", user->nick);
-         }
-        else
-        {
-            /* Return a AC D */
-            putsock("%s " P10_ACCOUNT " %s D %s", self->numeric, server->numeric , argv[3]);
-        }
+        loc_auth_async(NULL, argv[4], argv[5], NULL, loc_reply, loc_reply_new(server, argv[3], user->nick));
         return 1;
     }
     else if(!strcmp(argv[2],"H")) /* New enhanced (host) version of C */
     {
-        if((hi = loc_auth(NULL, argv[5], argv[6], argv[4] )))
-        {
-            /* Return a AC A */
-            putsock("%s " P10_ACCOUNT " %s A %s "FMT_TIME_T, self->numeric, server->numeric , argv[3], hi->registered);
-        }
-        else
-        {
-            /* Return a AC D */
-            putsock("%s " P10_ACCOUNT " %s D %s", self->numeric, server->numeric , argv[3]);
-        }
+        loc_auth_async(NULL, argv[5], argv[6], argv[4], loc_reply, loc_reply_new(server, argv[3], NULL));
         return 1;
     }
     else if(!strcmp(argv[2],"S"))
     {
-        if((hi = loc_auth(argv[5], argv[6], argv[7], argv[4])))
-        {
-            /* Return a AC A */
-            putsock("%s " P10_ACCOUNT " %s A %s "FMT_TIME_T, self->numeric, server->numeric , argv[3], hi->registered);
-        }
-        else
-        {
-            /* Return a AC D */
-            putsock("%s " P10_ACCOUNT " %s D %s", self->numeric, server->numeric , argv[3]);
-        }
+        loc_auth_async(argv[5], argv[6], argv[7], argv[4], loc_reply, loc_reply_new(server, argv[3], NULL));
         return 1;
     }
     else if(!strcmp(argv[2],"R") && argc >= 7 && !strcmp(argv[5],"RENAME"))

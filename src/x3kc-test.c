@@ -185,8 +185,61 @@ test_seam(void)
     assert(edit_refused("{" USER "}", "", 5));
     assert(x3kc_repr_set_level(NULL, "x3_opserv_level", 5) == -1);
 #undef USER
+
+    /* A password login's answer, for the login paths (AUTH, login-on-connect,
+     * SASL PLAIN).  The answers that end an AUTH before X3 looks at the
+     * handle, and their replies; OK and a wrong password go on. */
+    assert(x3kc_login_reply(X3KC_OK) == NULL);
+    assert(x3kc_login_reply(X3KC_BAD_PASSWORD) == NULL);
+    assert(strcmp(x3kc_login_reply(X3KC_DISABLED), "NSMSG_KC_DISABLED") == 0);
+    assert(strcmp(x3kc_login_reply(X3KC_NOT_SET_UP), "NSMSG_KC_NOT_SET_UP") == 0);
+    assert(strcmp(x3kc_login_reply(X3KC_BUSY), "NSMSG_KC_BUSY") == 0);
+    assert(strcmp(x3kc_login_reply(X3KC_UNREACHABLE), "NSMSG_KC_FAIL") == 0);
+    /* not answers a login gets; still an outage, never a way in */
+    assert(strcmp(x3kc_login_reply(X3KC_NOT_FOUND), "NSMSG_KC_FAIL") == 0);
+    assert(strcmp(x3kc_login_reply(X3KC_REJECTED), "NSMSG_KC_FAIL") == 0);
+    assert(strcmp(x3kc_login_reply((enum x3kc_result)99), "NSMSG_KC_FAIL") == 0);
+    /* Only a wrong password counts as a failed password (reply, failpw
+     * hooks, auth policer): an outage, a busy seam, X3's own client being
+     * refused, a disabled or half-set-up account never do. */
+    assert(x3kc_failed_password(X3KC_BAD_PASSWORD) == 1);
+    assert(x3kc_failed_password(X3KC_OK) == 0);
+    assert(x3kc_failed_password(X3KC_DISABLED) == 0);
+    assert(x3kc_failed_password(X3KC_NOT_SET_UP) == 0);
+    assert(x3kc_failed_password(X3KC_BUSY) == 0);
+    assert(x3kc_failed_password(X3KC_UNREACHABLE) == 0);
+    assert(x3kc_failed_password(X3KC_NOT_FOUND) == 0);
+    assert(x3kc_failed_password(X3KC_REJECTED) == 0);
 }
 #endif /* WITH_KEYCLOAK */
+
+/* The Keycloak-id decision a login makes once the account name is known to
+ * be the Keycloak user's (handle_account for an announced id, AUTH / LOC /
+ * SASL PLAIN for the id of a password grant). */
+static void
+test_kcid_decide(void)
+{
+    const char *A = "a6e4EJ2tEdGAtADAT9QwyA", *B = "BBBBBBBBBBBBBBBBBBBBBB";
+
+    /* equal: passes, whatever the other inputs */
+    assert(kcid_decide(A, 0, 0, 0, A) == KCID_PASS);
+    assert(kcid_decide(A, 0, 1, 1, A) == KCID_PASS);
+    /* none stored: adopted */
+    assert(kcid_decide(NULL, 0, 0, 0, A) == KCID_ADOPT);
+    assert(kcid_decide(NULL, 0, 1, 1, A) == KCID_ADOPT);
+    /* an id the handle's binding replaced: refused, stored or not (after
+     * REBIND * nothing is stored, and it must not be re-adopted) */
+    assert(kcid_decide(B, 1, 0, 0, A) == KCID_REFUSE_STALE);
+    assert(kcid_decide(B, 1, 1, 0, A) == KCID_REFUSE_STALE);
+    assert(kcid_decide(NULL, 1, 0, 0, A) == KCID_REFUSE_STALE);
+    assert(kcid_decide(NULL, 1, 1, 1, A) == KCID_REFUSE_STALE);
+    /* different: by default refused */
+    assert(kcid_decide(B, 0, 0, 0, A) == KCID_REFUSE_MISMATCH);
+    assert(kcid_decide(B, 0, 0, 1, A) == KCID_REFUSE_MISMATCH);
+    /* different with keycloak_id_reset: reset, unless suspended */
+    assert(kcid_decide(B, 0, 1, 0, A) == KCID_RESET);
+    assert(kcid_decide(B, 0, 1, 1, A) == KCID_REFUSE_SUSPENDED);
+}
 
 int main(void)
 {
@@ -198,6 +251,7 @@ int main(void)
     assert(kcid_to_uuid("a6e4EJ2tEdGAtADAT9Qwy", u) == 0);     /* 21 chars */
     assert(kcid_to_uuid("a6e4EJ2tEdGAtADAT9Qwy!", u) == 0);    /* bad char */
     assert(kcid_to_uuid(NULL, u) == 0);
+    test_kcid_decide();
 #ifdef WITH_KEYCLOAK
     test_seam();
     puts("x3kc-test: ok (kcid, seam)");

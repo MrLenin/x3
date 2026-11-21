@@ -43,6 +43,19 @@
  * X3KC_UNREACHABLE. */
 enum x3kc_result x3kc_map_write(int kc_result);
 
+/* The AuthServ reply (a message id) for a password login's answer that
+ * ends an AUTH before X3 looks at the handle: NSMSG_KC_DISABLED,
+ * NSMSG_KC_NOT_SET_UP (takes the reason), NSMSG_KC_BUSY, and NSMSG_KC_FAIL
+ * for an outage and for any answer a login is not supposed to get.  NULL
+ * for X3KC_OK and X3KC_BAD_PASSWORD, which go on to the handle's checks
+ * (the latter to the wrong-password path). */
+const char *x3kc_login_reply(enum x3kc_result res);
+
+/* 1 for the one answer that counts as a failed password -- the
+ * wrong-password reply, the failpw hooks, the auth policer --
+ * X3KC_BAD_PASSWORD; 0 for every other. */
+int x3kc_failed_password(enum x3kc_result res);
+
 /* How many requests in flight queued look-ups may fill, for a cap of
  * max_pending: the cap less a reserve of max(1, max_pending / 4) kept for
  * calls that do not queue (logins above all), but at least 1, so that
