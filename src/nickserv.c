@@ -392,6 +392,13 @@ static const struct message_entry msgtab[] = {
     { "NSMSG_KC_PENDING", "A login for this connection is already in progress." },
     { "NSMSG_KC_NO_EMAIL", "Your account has no email address at the account server, and this network requires one. Add one there, then log in again." },
     { "NSMSG_KC_NO_EMAIL_URL", "Your account has no email address at the account server, and this network requires one. Add one on the web: %s  Then log in again." },
+    { "NSMSG_KC_WEB_REGISTER", "Accounts are registered on the web: %s  Then log in here with AUTH." },
+    { "NSMSG_KC_WEB_ACCOUNT", "Passwords and email addresses are changed on the web: %s" },
+    { "NSMSG_KC_WEB_RESET", "A lost password is reset on the web: %s" },
+    { "NSMSG_KC_UNBOUND", "Account $b%s$b is not bound to a Keycloak user; only X3 was changed." },
+    { "NSMSG_KC_DELETE_FAILED", "Account %s was removed from X3 but could not be deleted on the account server." },
+    { "NSMSG_KC_RENAME_REFUSED", "Accounts cannot be renamed while X3 uses Keycloak." },
+    { "NSMSG_KC_UNREGISTER_OFF", "Accounts are removed by network staff, not with this command." },
     { "NSMSG_RECLAIMED_NONE", "You cannot manually reclaim a nick." },
     { "NSMSG_RECLAIMED_WARN", "Sent a request for %s to change their nick." },
     { "NSMSG_RECLAIMED_SVSNICK", "Forcibly changed %s's nick." },
@@ -789,11 +796,196 @@ free_handle_info(void *vhi)
 
 static void set_user_handle_info(struct userNode *user, struct handle_info *hi, int stamp);
 
+#ifdef WITH_KEYCLOAK
+/* Keycloak mode turns off the commands that would create an account or
+ * change a password or an email address (REGISTER, OREGISTER, PASS, SET /
+ * OSET PASSWORD and EMAIL with a value, RESETPASS, AUTHCOOKIE, COOKIE) and
+ * a user's own UNREGISTER: each answers -- before any other check, having
+ * masked the arguments its working path masks -- with where it is done
+ * instead, and changes nothing.  This holds whatever keycloak_writeback
+ * says: X3 never creates a Keycloak user nor changes a password or an
+ * address there. */
+static const char *
+nickserv_kc_register_url(void)
+{
+    return *nickserv_conf.keycloak_register_url ? nickserv_conf.keycloak_register_url
+                                                 : nickserv_conf.keycloak_account_url;
+}
+
+/* The Keycloak delete an unregister sends (keycloak_writeback on) once the
+ * handle is gone from X3.  The record holds the oper who asked, not a
+ * numeric (see struct auth_pending); nickserv_remove_user() detaches them
+ * (`asker` NULL) when they quit, and expiry has no asker at all.  The seam
+ * answers exactly once; a failure other than "no such user" is logged and
+ * told to the asker if still there.  The handle is gone by then: the record
+ * keeps its name and id. */
+struct kc_delete_pending {
+    struct kc_delete_pending *prev, *next;
+    struct userNode *asker;     /* NULL: nobody to tell */
+    struct userNode *bot;       /* the service asked; NULL: gone, answer as nickserv */
+    char *handle;
+    char kcid[23];
+};
+
+static struct kc_delete_pending *kc_delete_head;
+
+static void
+kc_delete_unlink(struct kc_delete_pending *dp)
+{
+    if (dp->next)
+        dp->next->prev = dp->prev;
+    if (dp->prev)
+        dp->prev->next = dp->next;
+    else if (kc_delete_head == dp)
+        kc_delete_head = dp->next;
+    dp->prev = dp->next = NULL;
+}
+
+static void
+kc_delete_free(struct kc_delete_pending *dp)
+{
+    free(dp->handle);
+    free(dp);
+}
+
+/* A user (or a service) is going away: no delete's answer may reach it. */
+static void
+kc_delete_forget(struct userNode *user)
+{
+    struct kc_delete_pending *dp;
+
+    for (dp = kc_delete_head; dp; dp = dp->next) {
+        if (dp->asker == user)
+            dp->asker = NULL;
+        if (dp->bot == user)
+            dp->bot = NULL;
+    }
+}
+
+/* Failed deletes are logged quietly: an expiry or SEARCH UNREGISTER run
+ * can unregister hundreds of handles at once, and past keycloak_max_pending
+ * in flight the seam answers each further delete X3KC_BUSY at once (it is
+ * not retried: X3's handle is gone and the Keycloak user stays, to get a
+ * fresh handle at its next login).  A delete answered X3KC_UNREACHABLE at
+ * its deadline may still be carried out by Keycloak later: "may still
+ * exist".  The first failure of a run gets its own
+ * line, then at most one line per KC_DELETE_SUMMARY_SECS with the count
+ * since; each one is also logged at DEBUG. */
+#define KC_DELETE_SUMMARY_SECS 10
+static unsigned int kc_delete_quiet;
+static int kc_delete_summary_armed;
+
+static void
+kc_delete_summary(UNUSED_ARG(void *data))
+{
+    kc_delete_summary_armed = 0;
+    if (!kc_delete_quiet)
+        return;                 /* the run is over */
+    log_module(NS_LOG, LOG_WARNING, "In the last %us, %u more unregistered account(s) could not be deleted in Keycloak; those Keycloak users may still exist.",
+               KC_DELETE_SUMMARY_SECS, kc_delete_quiet);
+    kc_delete_quiet = 0;
+    timeq_add(now + KC_DELETE_SUMMARY_SECS, kc_delete_summary, NULL);
+    kc_delete_summary_armed = 1;
+}
+
+static const char *
+kc_delete_why(enum x3kc_result res)
+{
+    switch (res) {
+    case X3KC_BUSY: return "too many Keycloak requests in flight";
+    case X3KC_UNREACHABLE: return "no answer in time, or an error status";
+    case X3KC_REJECTED: return "Keycloak refused it";
+    default: return "unexpected answer";
+    }
+}
+
+static void
+kc_delete_done(enum x3kc_result res, void *data)
+{
+    struct kc_delete_pending *dp = data;
+
+    kc_delete_unlink(dp);
+    if (res == X3KC_OK) {
+        log_module(NS_LOG, LOG_INFO, "Unregistered account %s: Keycloak user %s deleted.", dp->handle, dp->kcid);
+    } else if (res == X3KC_NOT_FOUND) {
+        log_module(NS_LOG, LOG_INFO, "Unregistered account %s: Keycloak user %s was already gone.", dp->handle, dp->kcid);
+    } else {
+        log_module(NS_LOG, LOG_DEBUG, "Unregistered account %s: Keycloak user %s not deleted (%s, result %d).",
+                   dp->handle, dp->kcid, kc_delete_why(res), (int)res);
+        if (kc_delete_summary_armed) {
+            kc_delete_quiet++;
+        } else {
+            log_module(NS_LOG, LOG_WARNING, "Account %s was unregistered in X3, but its Keycloak user %s could not be deleted (%s) and may still exist; further such failures are counted, one line per %us.",
+                       dp->handle, dp->kcid, kc_delete_why(res), KC_DELETE_SUMMARY_SECS);
+            timeq_add(now + KC_DELETE_SUMMARY_SECS, kc_delete_summary, NULL);
+            kc_delete_summary_armed = 1;
+        }
+        if (dp->asker)
+            send_message(dp->asker, dp->bot ? dp->bot : nickserv, "NSMSG_KC_DELETE_FAILED", dp->handle);
+    }
+    kc_delete_free(dp);
+}
+
+/* Sends the Keycloak delete for a handle X3 has just removed.  By the
+ * stored id only: a name is never looked up, so a Keycloak user that merely
+ * shares the name of an unbound handle is never touched. */
+static void
+kc_delete_begin(const char *handle, const char *kcid, struct userNode *asker, struct userNode *bot)
+{
+    struct kc_delete_pending *dp;
+
+    if (!(dp = calloc(1, sizeof(*dp))) || !(dp->handle = strdup(handle))) {
+        free(dp);
+        log_module(NS_LOG, LOG_ERROR, "Account %s was unregistered in X3, but its Keycloak user %s could not be deleted (out of memory) and still exists.",
+                   handle, kcid);
+        if (asker)
+            send_message(asker, bot ? bot : nickserv, "NSMSG_KC_DELETE_FAILED", handle);
+        return;
+    }
+    safestrncpy(dp->kcid, kcid, sizeof(dp->kcid));
+    dp->asker = asker;
+    dp->bot = bot;
+    dp->next = kc_delete_head;
+    if (kc_delete_head)
+        kc_delete_head->prev = dp;
+    kc_delete_head = dp;
+    /* The answer may come before this returns (busy, Keycloak off). */
+    x3kc_delete(dp->kcid, kc_delete_done, dp);
+}
+#endif /* WITH_KEYCLOAK */
+
+/* Removes the handle.  notify gets the "unregistered" reply (and the
+ * unregister hooks see it); asker is who asked for the removal, told about
+ * the Keycloak side in Keycloak mode -- the same user as notify, except for
+ * MERGE (asker only) and expiry (neither). */
 static int
-nickserv_unregister_handle(struct handle_info *hi, struct userNode *notify, struct userNode *bot)
+nickserv_unregister_handle(struct handle_info *hi, struct userNode *notify, struct userNode *bot,
+                           struct userNode *asker)
 {
     unsigned int n;
     struct userNode *uNode;
+#ifdef WITH_KEYCLOAK
+    char *kc_handle = NULL;
+    char kc_id[23];
+    int kc_delete = 0;
+
+    /* Keycloak mode: X3's handle goes first, as now, then the Keycloak
+     * user (in the background).  The other way round, a failed delete
+     * would leave a handle that outlives its Keycloak user, which is how a
+     * name gets reused; a Keycloak user that outlives its handle just gets
+     * a fresh one at its next login. */
+    if (nickserv_conf.keycloak_enable && nickserv_conf.keycloak_writeback) {
+        kc_handle = strdup(hi->handle);
+        if (hi->kc_id) {
+            safestrncpy(kc_id, hi->kc_id, sizeof(kc_id));
+            kc_delete = 1;
+        } else {
+            kc_delete = -1;     /* unbound: X3 only */
+        }
+    }
+#else
+    (void)asker;
+#endif
 
 #ifdef WITH_LDAP
     if(nickserv_conf.ldap_enable && nickserv_conf.ldap_admin_dn) {
@@ -828,6 +1020,14 @@ nickserv_unregister_handle(struct handle_info *hi, struct userNode *notify, stru
         SyncLog("UNREGISTER %s", hi->handle);
 
     dict_remove(nickserv_handle_dict, hi->handle);
+#ifdef WITH_KEYCLOAK
+    /* hi is freed now. */
+    if (kc_delete == 1)
+        kc_delete_begin(kc_handle ? kc_handle : "(unknown)", kc_id, asker, bot);
+    else if (kc_delete == -1 && asker)
+        send_message(asker, bot ? bot : nickserv, "NSMSG_KC_UNBOUND", kc_handle ? kc_handle : "(unknown)");
+    free(kc_handle);
+#endif
     return true;
 }
 
@@ -1703,6 +1903,14 @@ static NICKSERV_FUNC(cmd_register)
     char syncpass[MD5_CRYPT_LENGTH];
     int no_auth, weblink;
 
+#ifdef WITH_KEYCLOAK
+    if (nickserv_conf.keycloak_enable) {
+        if (argc > 2)
+            argv[2] = "****";
+        reply("NSMSG_KC_WEB_REGISTER", nickserv_kc_register_url());
+        return 0;
+    }
+#endif
     if (checkDefCon(DEFCON_NO_NEW_NICKS) && !IsOper(user)) {
         reply("NSMSG_DEFCON_NO_NEW_NICKS", nickserv_conf.disable_nicks ? "accounts" : "nicknames");
         return 0;
@@ -1862,6 +2070,14 @@ static NICKSERV_FUNC(cmd_oregister)
     char* mask = NULL;
     char* nick = NULL;
 
+#ifdef WITH_KEYCLOAK
+    if (nickserv_conf.keycloak_enable) {
+        if (argc > 2)
+            argv[2] = "****";
+        reply("NSMSG_KC_WEB_REGISTER", nickserv_kc_register_url());
+        return 0;
+    }
+#endif
     NICKSERV_MIN_PARMS(3);
    
     account = argv[1];
@@ -2536,6 +2752,14 @@ static NICKSERV_FUNC(cmd_rename_handle)
     char *old_handle;
     unsigned int nn;
 
+#ifdef WITH_KEYCLOAK
+    /* The Keycloak user keeps its name: a renamed handle would no longer
+     * match it. */
+    if (nickserv_conf.keycloak_enable) {
+        reply("NSMSG_KC_RENAME_REFUSED");
+        return 0;
+    }
+#endif
     NICKSERV_MIN_PARMS(3);
     if(nickserv_conf.force_handles_lowercase)
         irc_strtolower(argv[2]);
@@ -3100,7 +3324,8 @@ void nickserv_do_autoauth(struct userNode *user)
 
     /* User doesn't match host masks */
     if (!valid_user_for(user, hi)) {
-        if (hi->email_addr && nickserv_conf.email_enabled)
+        /* (Not in Keycloak mode: AUTHCOOKIE is off there.) */
+        if (!nickserv_conf.keycloak_enable && hi->email_addr && nickserv_conf.email_enabled)
             send_message_type(4, user, nickserv,
                               handle_find_message(hi, "NSMSG_USE_AUTHCOOKIE"),
                               hi->handle);
@@ -3129,7 +3354,8 @@ void nickserv_do_autoauth(struct userNode *user)
     }
 
     set_user_handle_info(user, hi, 1);
-    if (nickserv_conf.email_required && !hi->email_addr)
+    /* (Not in Keycloak mode: SET EMAIL is off there.) */
+    if (!nickserv_conf.keycloak_enable && nickserv_conf.email_required && !hi->email_addr)
         send_message_type(4, user, nickserv,
                           handle_find_message(hi, "NSMSG_PLEASE_SET_EMAIL"));
 
@@ -3742,7 +3968,8 @@ static NICKSERV_FUNC(cmd_allowauth)
         dict_insert(nickserv_allow_auth_dict, target->nick, hi);
         reply("NSMSG_AUTH_ALLOWED", target->nick, hi->handle);
         send_message(target, nickserv, "NSMSG_AUTH_ALLOWED_MSG", hi->handle, hi->handle);
-        if (nickserv_conf.email_enabled)
+        /* (It points at SET EMAIL and AUTHCOOKIE, both off in Keycloak mode.) */
+        if (nickserv_conf.email_enabled && !nickserv_conf.keycloak_enable)
             send_message(target, nickserv, "NSMSG_AUTH_ALLOWED_EMAIL");
     } else {
         if (dict_remove(nickserv_allow_auth_dict, target->nick))
@@ -3759,6 +3986,12 @@ static NICKSERV_FUNC(cmd_authcookie)
 {
     struct handle_info *hi;
 
+#ifdef WITH_KEYCLOAK
+    if (nickserv_conf.keycloak_enable) {
+        reply("NSMSG_KC_WEB_RESET", nickserv_conf.keycloak_account_url);
+        return 0;
+    }
+#endif
     NICKSERV_MIN_PARMS(2);
     if (user->handle_info) {
         reply("NSMSG_ALREADY_AUTHED", user->handle_info->handle);
@@ -3860,6 +4093,14 @@ static NICKSERV_FUNC(cmd_resetpass)
     char crypted[MD5_CRYPT_LENGTH];
     int weblink;
 
+#ifdef WITH_KEYCLOAK
+    if (nickserv_conf.keycloak_enable) {
+        if (argc > 2)
+            argv[2] = "****";
+        reply("NSMSG_KC_WEB_RESET", nickserv_conf.keycloak_account_url);
+        return 0;
+    }
+#endif
     NICKSERV_MIN_PARMS(3);
     if(argc >= 4 && !strcmp(argv[3], "WEBLINK"))
         weblink = 1;
@@ -3895,6 +4136,12 @@ static NICKSERV_FUNC(cmd_cookie)
     struct handle_info *hi;
     const char *cookie;
 
+#ifdef WITH_KEYCLOAK
+    if (nickserv_conf.keycloak_enable) {
+        reply("NSMSG_KC_WEB_RESET", nickserv_conf.keycloak_account_url);
+        return 0;
+    }
+#endif
     if ((argc == 2) && (hi = user->handle_info) && hi->cookie && (hi->cookie->type == EMAIL_CHANGE)) {
         cookie = argv[1];
     } else {
@@ -4070,6 +4317,16 @@ static NICKSERV_FUNC(cmd_pass)
     int ldap_result;
 #endif
 
+#ifdef WITH_KEYCLOAK
+    if (nickserv_conf.keycloak_enable) {
+        if (argc > 1)
+            argv[1] = "****";
+        if (argc > 2)
+            argv[2] = "****";
+        reply("NSMSG_KC_WEB_ACCOUNT", nickserv_conf.keycloak_account_url);
+        return 0;
+    }
+#endif
     NICKSERV_MIN_PARMS(3);
     hi = user->handle_info;
     old_pass = argv[1];
@@ -4572,6 +4829,17 @@ static OPTION_FUNC(opt_password)
     if(argc < 2) {
        return 0;
     }
+#ifdef WITH_KEYCLOAK
+    if (nickserv_conf.keycloak_enable) {
+        /* (The working path does not mask it: an OSET that sets a
+         * password logs it.  This answer is never logged, but masks it
+         * all the same.) */
+        argv[1] = "****";
+        if (!(noreply))
+            reply("NSMSG_KC_WEB_ACCOUNT", nickserv_conf.keycloak_account_url);
+        return 0;
+    }
+#endif
     if (!override) {
         if (!(noreply))
 	    reply("NSMSG_USE_CMD_PASS");
@@ -4627,6 +4895,13 @@ static OPTION_FUNC(opt_flags)
 
 static OPTION_FUNC(opt_email)
 {
+#ifdef WITH_KEYCLOAK
+    if (nickserv_conf.keycloak_enable && argc > 1) {
+        if (!(noreply))
+            reply("NSMSG_KC_WEB_ACCOUNT", nickserv_conf.keycloak_account_url);
+        return 0;
+    }
+#endif
     if (argc > 1) {
         const char *str;
         if (!valid_email(argv[1])) {
@@ -5138,12 +5413,22 @@ static NICKSERV_FUNC(cmd_unregister)
     struct handle_info *hi;
     char *passwd;
 
+#ifdef WITH_KEYCLOAK
+    /* Off in Keycloak mode: X3 checks no password of its own there, and
+     * staff remove accounts (OUNREGISTER). */
+    if (nickserv_conf.keycloak_enable) {
+        if (argc > 1)
+            argv[1] = "****";
+        reply("NSMSG_KC_UNREGISTER_OFF");
+        return 0;
+    }
+#endif
     NICKSERV_MIN_PARMS(2);
     hi = user->handle_info;
     passwd = argv[1];
     argv[1] = "****";
     if (checkpass(passwd, hi->passwd)) {
-        if(nickserv_unregister_handle(hi, user, cmd->parent->bot))
+        if(nickserv_unregister_handle(hi, user, cmd->parent->bot, user))
             return 1;
         else
             return 0;
@@ -5179,7 +5464,7 @@ static NICKSERV_FUNC(cmd_ounregister)
     }
     snprintf(reason, sizeof(reason), "%s unregistered account %s.", user->handle_info->handle, hi->handle);
     global_message(MESSAGE_RECIPIENT_STAFF, reason);
-    if(nickserv_unregister_handle(hi, user, cmd->parent->bot))
+    if(nickserv_unregister_handle(hi, user, cmd->parent->bot, user))
         return 1;
     else
         return 0;
@@ -5511,7 +5796,7 @@ static NICKSERV_FUNC(cmd_merge)
                         user->handle_info->handle, hi_from->handle, hi_to->handle);
 
     /* Unregister the "from" handle. */
-    nickserv_unregister_handle(hi_from, NULL, cmd->parent->bot);
+    nickserv_unregister_handle(hi_from, NULL, cmd->parent->bot, user);
     /* TODO: fix it so that if the ldap delete in nickserv_unregister_handle fails, 
      * the process isn't completed.
      */
@@ -5818,7 +6103,7 @@ static void
 search_unregister_func (struct userNode *source, struct handle_info *match, UNUSED_ARG(struct nickserv_discrim *discrim))
 {
     if (oper_has_access(source, nickserv, match->opserv_level, 0))
-        nickserv_unregister_handle(match, source, nickserv); // XXX nickserv hard coded
+        nickserv_unregister_handle(match, source, nickserv, source); // XXX nickserv hard coded
 }
 
 #ifdef WITH_LDAP
@@ -5933,6 +6218,20 @@ static NICKSERV_FUNC(cmd_search)
     if (!discrim)
         return 0;
 
+#ifdef WITH_KEYCLOAK
+    /* SET PASSWORD / EMAIL refuse each match quietly (noreply) in Keycloak
+     * mode: say it once, and do not walk the accounts. */
+    if (nickserv_conf.keycloak_enable && (action == search_set_func) && discrim->setwhat && discrim->setval) {
+        option_func_t *opt = dict_find(nickserv_opt_dict, discrim->setwhat, NULL);
+
+        if (opt == opt_password || opt == opt_email) {
+            reply("NSMSG_KC_WEB_ACCOUNT", nickserv_conf.keycloak_account_url);
+            free(discrim);
+            return 0;
+        }
+    }
+#endif
+
     if (action == search_print_func)
         reply("NSMSG_ACCOUNT_SEARCH_RESULTS");
     else if (action == search_count_func)
@@ -5960,6 +6259,16 @@ static MODCMD_FUNC(cmd_checkpass)
         reply("MSG_HANDLE_UNKNOWN", argv[1]);
         return 0;
     }
+#ifdef WITH_KEYCLOAK
+    /* In Keycloak mode no password is checked against x3.db: a handle has
+     * no hash of its Keycloak password (auto-created ones none at all, and
+     * an older one's is never consulted), so nothing matches. */
+    if (nickserv_conf.keycloak_enable) {
+        argv[2] = "****";
+        reply("CHECKPASS_NO");
+        return 1;
+    }
+#endif
     if (checkpass(argv[2], hi->passwd))
         reply("CHECKPASS_YES");
     else
@@ -6241,7 +6550,7 @@ expire_handles(UNUSED_ARG(void *data))
         expiry = hi->channels ? nickserv_conf.handle_expire_delay : nickserv_conf.nochan_handle_expire_delay;
         if ((now - hi->lastseen) > expiry) {
             log_module(NS_LOG, LOG_INFO, "Expiring account %s for inactivity.", hi->handle);
-            nickserv_unregister_handle(hi, NULL, NULL);
+            nickserv_unregister_handle(hi, NULL, NULL, NULL);
         }
     }
 
@@ -7296,8 +7605,9 @@ nickserv_remove_user(struct userNode *user, UNUSED_ARG(struct userNode *killer),
 #ifdef WITH_KEYCLOAK
     /* Before the userNode is freed: an AUTH still waiting for Keycloak
      * must not reach it, nor whoever gets its numeric next; nor a stamp
-     * look-up. */
+     * look-up, nor an unregister's Keycloak delete. */
     auth_pending_forget(user);
+    kc_delete_forget(user);
 #ifdef WITH_PROTOCOL_P10
     stamp_pending_forget(user);
 #endif
@@ -7850,6 +8160,14 @@ nickserv_db_cleanup(UNUSED_ARG(void* extra))
         auth_pending_unlink(ap);
         auth_pending_free(ap);
     }
+    while (kc_delete_head) {
+        struct kc_delete_pending *dp = kc_delete_head;
+        kc_delete_unlink(dp);
+        kc_delete_free(dp);
+    }
+    timeq_del(0, kc_delete_summary, NULL, TIMEQ_IGNORE_WHEN);
+    kc_delete_summary_armed = 0;
+    kc_delete_quiet = 0;
     /* SASL sessions first: a pending one marks its login dead. */
     while (saslsessions)
         sasl_delete_session(saslsessions);
@@ -8013,6 +8331,20 @@ init_nickserv(const char *nick)
         nickserv_define_func("ODELCOOKIE", cmd_odelcookie, 0, 1, 0);
         dict_insert(nickserv_opt_dict, "EMAIL", opt_email);
     }
+#ifdef WITH_KEYCLOAK
+    else if (nickserv_conf.keycloak_enable) {
+        /* In Keycloak mode these exist whatever email_enabled says: they
+         * answer with the web address of what they used to do (and SET
+         * EMAIL with no value shows the address Keycloak's tokens keep
+         * up to date).  A service that already has bindings does not pick
+         * up new commands: an operator binds them once, e.g.
+         * /msg O3 BIND AuthServ RESETPASS *nickserv.resetpass. */
+        nickserv_define_func("AUTHCOOKIE", cmd_authcookie, -1, 0, 0);
+        nickserv_define_func("RESETPASS", cmd_resetpass, -1, 0, 0);
+        nickserv_define_func("COOKIE", cmd_cookie, -1, 0, 0);
+        dict_insert(nickserv_opt_dict, "EMAIL", opt_email);
+    }
+#endif
     nickserv_define_func("GHOST", cmd_ghost, -1, 1, 0);
     /* ignore commands */
     nickserv_define_func("ADDIGNORE", cmd_addignore, -1, 1, 0);

@@ -601,12 +601,19 @@ write_outcome(const char *what, const char *uuid, int result)
     if (res == X3KC_REJECTED)
         log_module(KC_LOG, LOG_ERROR, "Keycloak refused X3's service account the %s of user %s: it needs the realm-management role manage-users.",
                    what, uuid);
-    else if (res == X3KC_UNREACHABLE && result == KC_ERROR)
-        log_module(KC_LOG, LOG_ERROR, "Keycloak %s of user %s failed (no answer, or an error status; kc reports a refusal of X3's service account the same way: if Keycloak is up, check that client %s's service account has the realm-management role manage-users).",
-                   what, uuid, nickserv_conf.keycloak_client_id);
-    else if (res == X3KC_UNREACHABLE)
-        log_module(KC_LOG, LOG_WARNING, "Keycloak %s of user %s failed (kc result %d).", what, uuid, result);
-    else if (res == X3KC_NOT_FOUND)
+    else if (res == X3KC_UNREACHABLE) {
+        /* Quietly, as failure_note(): an expiry run during an outage
+         * sends up to keycloak_max_pending deletes at once. */
+        log_module(KC_LOG, LOG_DEBUG, "Keycloak %s of user %s failed (kc result %d).", what, uuid, result);
+        if (quiet_note(QUIET_FAILED)) {
+            if (result == KC_ERROR)
+                log_module(KC_LOG, LOG_ERROR, "Keycloak %s of user %s failed (no answer, or an error status; kc reports a refusal of X3's service account the same way: if Keycloak is up, check that client %s's service account has the realm-management role manage-users); further calls without an answer are counted, one line per %us.",
+                           what, uuid, nickserv_conf.keycloak_client_id, QUIET_SUMMARY_SECS);
+            else
+                log_module(KC_LOG, LOG_WARNING, "Keycloak %s of user %s failed (kc result %d); further calls without an answer are counted, one line per %us.",
+                           what, uuid, result, QUIET_SUMMARY_SECS);
+        }
+    } else if (res == X3KC_NOT_FOUND)
         log_module(KC_LOG, LOG_INFO, "Keycloak %s: user %s (or the group) does not exist.", what, uuid);
     return res;
 }
