@@ -300,15 +300,20 @@ enum x3kc_stamp_step
 x3kc_stamp_step(enum x3kc_result res, int user_present, int user_authed,
                 const char *announced_id, const char *found_id, int handle_exists)
 {
+    int confirmed = res == X3KC_OK && found_id && *found_id;
+    int announced = announced_id && *announced_id;
+
     if (!user_present || user_authed)
         return X3KC_STAMP_DROP;
+    if (confirmed && announced && strcmp(announced_id, found_id))
+        return X3KC_STAMP_ID_MISMATCH;
+    if (handle_exists)
+        return (confirmed && !announced) ? X3KC_STAMP_BIND_LOOKED_UP : X3KC_STAMP_KNOWN;
     if (res == X3KC_NOT_FOUND)
         return X3KC_STAMP_UNKNOWN;
-    if (res != X3KC_OK || !found_id || !*found_id)
+    if (!confirmed)
         return X3KC_STAMP_RETRY_LATER;
-    if (announced_id && *announced_id && strcmp(announced_id, found_id))
-        return X3KC_STAMP_ID_MISMATCH;
-    return handle_exists ? X3KC_STAMP_KNOWN : X3KC_STAMP_CREATE;
+    return X3KC_STAMP_CREATE;
 }
 
 #else /* !WITH_KEYCLOAK */

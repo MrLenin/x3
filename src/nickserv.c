@@ -391,6 +391,7 @@ static const struct message_entry msgtab[] = {
     { "NSMSG_KC_NOT_SET_UP", "That account is not fully set up: %s" },
     { "NSMSG_KC_PENDING", "A login for this connection is already in progress." },
     { "NSMSG_KC_NO_EMAIL", "Your account has no email address at the account server, and this network requires one. Add one there, then log in again." },
+    { "NSMSG_KC_NO_EMAIL_URL", "Your account has no email address at the account server, and this network requires one. Add one on the web: %s  Then log in again." },
     { "NSMSG_RECLAIMED_NONE", "You cannot manually reclaim a nick." },
     { "NSMSG_RECLAIMED_WARN", "Sent a request for %s to change their nick." },
     { "NSMSG_RECLAIMED_SVSNICK", "Forcibly changed %s's nick." },
@@ -2891,7 +2892,13 @@ nickserv_kc_autocreate(const char *name, const char *kcid, const char *email,
             *refusal = "NSMSG_KC_NO_EMAIL";
         return NULL;
     }
-    if (!(hi = nickserv_register_local(NULL, NULL, name, NULL, 0))) {
+    /* As LDAP's auto-create: for a connected user (AUTH, a stamp) the
+     * user's own registration notices and, without disable_nicks, its
+     * current nick registered to the handle; for a login that has no user
+     * yet (login-on-connect, SASL) the account name as a nick, if it can
+     * be one.  Nobody is logged in here (no_auth for the user). */
+    if (!(hi = owner ? nickserv_register_local(owner, owner, name, NULL, 1)
+                     : nickserv_register_local(NULL, NULL, name, NULL, 0))) {
         log_module(NS_LOG, LOG_WARNING, "%s: could not create the handle for Keycloak account %s (id %s).",
                    who, name, kcid);
         if (refusal)
@@ -3309,6 +3316,9 @@ auth_finish(struct userNode *user, struct userNode *bot, const char *handle,
                  if (!hi) {
                      if (refusal && !strcmp(refusal, "NSMSG_BAD_HANDLE"))
                          send_message(user, bot, refusal, handle);
+                     else if (refusal && !strcmp(refusal, "NSMSG_KC_NO_EMAIL")
+                              && nickserv_conf.keycloak_account_url && *nickserv_conf.keycloak_account_url)
+                         send_message(user, bot, "NSMSG_KC_NO_EMAIL_URL", nickserv_conf.keycloak_account_url);
                      else
                          send_message(user, bot, refusal ? refusal : "NSMSG_HANDLE_NOT_FOUND");
                      return NULL;
@@ -6883,13 +6893,37 @@ stamp_lookup_done(enum x3kc_result res, const char *kcid, const char *email, voi
                    user->nick, sp->account, sp->wire_id, kcid);
         break;
     case X3KC_STAMP_KNOWN:
-        /* Made meanwhile (a login Keycloak confirmed): the stamp as it
-         * came, the way of a stamp for a known handle.  With no id
-         * announced, the id Keycloak just gave stands in for one, so the
-         * id decision has something to decide on. */
-        snprintf(stamp, sizeof(stamp), "%s:%lu:%s", sp->account, sp->timestamp,
-                 sp->wire_id[0] ? sp->wire_id : kcid);
+        /* A handle of that name appeared meanwhile (a login Keycloak
+         * confirmed made it): the stamp exactly as it came, the way of a
+         * stamp for a known handle -- whatever this look-up answered. */
+        if (sp->wire_id[0])
+            snprintf(stamp, sizeof(stamp), "%s:%lu:%s", sp->account, sp->timestamp, sp->wire_id);
+        else if (sp->timestamp)
+            snprintf(stamp, sizeof(stamp), "%s:%lu", sp->account, sp->timestamp);
+        else
+            safestrncpy(stamp, sp->account, sizeof(stamp));
         handle_account(user, stamp);
+        break;
+    case X3KC_STAMP_BIND_LOOKED_UP:
+        /* A handle appeared meanwhile and the stamp announced no id: the
+         * id Keycloak has under that name is compared with the handle's.
+         * The handle's own id (or none yet: adopted) binds; anything else
+         * is ignored -- an id X3 looked up itself never resets a handle,
+         * and it is no announcement to report to opers. */
+        switch (handle_kcid_decide(hi, kcid)) {
+        case KCID_PASS:
+        case KCID_ADOPT:
+            if (HANDLE_FLAGGED(hi, SUSPENDED))
+                break;          /* as handle_account() does */
+            if (!hi->kc_id)
+                hi->kc_id = strdup(kcid);
+            set_user_handle_info(user, hi, 0);
+            break;
+        default:
+            log_module(MAIN_LOG, LOG_WARNING, "%s was stamped with account %s (no Keycloak id given); Keycloak's user of that name, looked up by X3, has id %s, which handle %s is not bound to (it has %s); not bound.",
+                       user->nick, sp->account, kcid, hi->handle, hi->kc_id ? hi->kc_id : "none, and that id was replaced");
+            break;
+        }
         break;
     case X3KC_STAMP_CREATE:
         if ((hi = nickserv_kc_autocreate(sp->account, kcid, email, user, NULL, user->nick, NULL)))

@@ -271,29 +271,41 @@ test_stamp_step(void)
         assert(x3kc_stamp_step(all[i], 1, 1, "", A, 0) == X3KC_STAMP_DROP);
         assert(x3kc_stamp_step(all[i], 1, 1, A, B, 1) == X3KC_STAMP_DROP);
     }
-    /* Keycloak has no such user: unknown, handle or not (a handle made
-     * meanwhile came from a login Keycloak confirmed: still not this
-     * stamp's business to bind without Keycloak's word). */
+    /* Keycloak has no such user, and still no handle: unknown. */
     assert(x3kc_stamp_step(X3KC_NOT_FOUND, 1, 0, "", NULL, 0) == X3KC_STAMP_UNKNOWN);
-    assert(x3kc_stamp_step(X3KC_NOT_FOUND, 1, 0, A, NULL, 1) == X3KC_STAMP_UNKNOWN);
-    /* No answer (outage, deadline, busy) or one a look-up never gets:
-     * left for the next event. */
+    assert(x3kc_stamp_step(X3KC_NOT_FOUND, 1, 0, A, NULL, 0) == X3KC_STAMP_UNKNOWN);
+    /* No answer (outage, deadline, busy) or one a look-up never gets, and
+     * still no handle: left for the next event. */
     assert(x3kc_stamp_step(X3KC_UNREACHABLE, 1, 0, "", NULL, 0) == X3KC_STAMP_RETRY_LATER);
     assert(x3kc_stamp_step(X3KC_BUSY, 1, 0, A, NULL, 0) == X3KC_STAMP_RETRY_LATER);
-    assert(x3kc_stamp_step(X3KC_REJECTED, 1, 0, "", NULL, 1) == X3KC_STAMP_RETRY_LATER);
+    assert(x3kc_stamp_step(X3KC_REJECTED, 1, 0, "", NULL, 0) == X3KC_STAMP_RETRY_LATER);
     assert(x3kc_stamp_step(X3KC_BAD_PASSWORD, 1, 0, "", NULL, 0) == X3KC_STAMP_RETRY_LATER);
     /* X3KC_OK without an id never counts as a confirmation. */
     assert(x3kc_stamp_step(X3KC_OK, 1, 0, "", NULL, 0) == X3KC_STAMP_RETRY_LATER);
     assert(x3kc_stamp_step(X3KC_OK, 1, 0, "", "", 0) == X3KC_STAMP_RETRY_LATER);
+    /* A handle that appeared meanwhile (another confirmed login made it):
+     * with no confirmation from this look-up -- none, not found, or OK
+     * without an id -- the stamp as it came goes the known-handle way. */
+    for (i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        if (all[i] == X3KC_OK)
+            continue;
+        assert(x3kc_stamp_step(all[i], 1, 0, "", NULL, 1) == X3KC_STAMP_KNOWN);
+        assert(x3kc_stamp_step(all[i], 1, 0, A, NULL, 1) == X3KC_STAMP_KNOWN);
+    }
+    assert(x3kc_stamp_step(X3KC_OK, 1, 0, "", NULL, 1) == X3KC_STAMP_KNOWN);
+    assert(x3kc_stamp_step(X3KC_OK, 1, 0, A, "", 1) == X3KC_STAMP_KNOWN);
     /* An announced id must be the one Keycloak has under that name; a
      * mismatch is ignored even when a handle exists by now (it must not
      * reach the id decision, which could reset that handle). */
     assert(x3kc_stamp_step(X3KC_OK, 1, 0, B, A, 0) == X3KC_STAMP_ID_MISMATCH);
     assert(x3kc_stamp_step(X3KC_OK, 1, 0, B, A, 1) == X3KC_STAMP_ID_MISMATCH);
-    /* Confirmed, a handle made meanwhile: the normal path (id decision). */
+    /* Confirmed, a handle made meanwhile, an id announced (equal): the
+     * known-handle way, with the stamp's own id. */
     assert(x3kc_stamp_step(X3KC_OK, 1, 0, A, A, 1) == X3KC_STAMP_KNOWN);
-    assert(x3kc_stamp_step(X3KC_OK, 1, 0, "", A, 1) == X3KC_STAMP_KNOWN);
-    assert(x3kc_stamp_step(X3KC_OK, 1, 0, NULL, A, 1) == X3KC_STAMP_KNOWN);
+    /* Confirmed, a handle made meanwhile, no id announced: the looked-up
+     * id is compared with the handle's by the caller (never a reset). */
+    assert(x3kc_stamp_step(X3KC_OK, 1, 0, "", A, 1) == X3KC_STAMP_BIND_LOOKED_UP);
+    assert(x3kc_stamp_step(X3KC_OK, 1, 0, NULL, A, 1) == X3KC_STAMP_BIND_LOOKED_UP);
     /* Confirmed, still no handle: create it. */
     assert(x3kc_stamp_step(X3KC_OK, 1, 0, A, A, 0) == X3KC_STAMP_CREATE);
     assert(x3kc_stamp_step(X3KC_OK, 1, 0, "", A, 0) == X3KC_STAMP_CREATE);
