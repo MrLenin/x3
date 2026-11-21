@@ -74,7 +74,11 @@ static char *group_cache_id;
  *     the record is freed only then: kc still holds it until it calls back;
  *   - requests in flight are counted (`counted`, `inflight`) for
  *     keycloak_max_pending, until kc's last callback for the record.
- * A queued look-up is a record that has not reached kc yet (`queued`).
+ * A queued look-up or delete is a record that has not reached kc yet
+ * (`queued`): both wait in one first-come, first-served queue and start
+ * within the same share of the slots.  A queued look-up's deadline runs
+ * from the call (its caller is waiting); a queued delete has none until it
+ * starts (nobody waits on it).
  * At exit every record is `dead`: kc's callbacks for it free it and answer
  * no one. */
 enum x3kc_kind { KIND_LOGIN, KIND_LOOKUP, KIND_DELETE, KIND_SET_OPER };
@@ -83,7 +87,7 @@ enum x3kc_step { STEP_NONE, STEP_GROUP_LOOKUP, STEP_GROUP_CHANGE, STEP_REPR_GET,
 
 struct x3kc_rec {
     struct x3kc_rec *prev, *next;       /* every record */
-    struct x3kc_rec *qprev, *qnext;     /* queued look-ups */
+    struct x3kc_rec *qprev, *qnext;     /* queued look-ups and deletes */
     enum x3kc_kind kind;
     union {
         x3kc_login_cb login;
@@ -139,9 +143,9 @@ seam_full(void)
     return inflight >= nickserv_conf.keycloak_max_pending;
 }
 
-/* Queued look-ups start only while they leave a reserve of slots for the
- * calls that do not queue (x3kc_queue_slots()), so a burst of look-ups
- * never crowds logins out. */
+/* Queued look-ups and deletes start only while they leave a reserve of
+ * slots for the calls that do not queue (x3kc_queue_slots()), so a burst
+ * of look-ups or an expiry run's deletes never crowds logins out. */
 static int
 queue_share_full(void)
 {
@@ -277,11 +281,12 @@ rec_answer(struct x3kc_rec *r, enum x3kc_result res, const char *kcid,
 }
 
 static void lookup_start(struct x3kc_rec *r, const char *account);
+static void delete_start(struct x3kc_rec *r);
 
-/* Starts queued look-ups while their share of the slots has room.  Not
- * re-entered: a
- * look-up answered while it is being started frees its slot and calls
- * this again, and the loop below picks that slot up. */
+/* Starts queued look-ups and deletes, in order, while their share of the
+ * slots has room.  Not re-entered: a call answered while it is being
+ * started frees its slot and calls this again, and the loop below picks
+ * that slot up. */
 static void
 pump(void)
 {
@@ -294,7 +299,10 @@ pump(void)
     while (queue_head && kc_configured && !queue_share_full()) {
         r = queue_head;
         queue_remove(r);
-        lookup_start(r, r->account);
+        if (r->kind == KIND_DELETE)
+            delete_start(r);
+        else
+            lookup_start(r, r->account);
     }
     pumping = 0;
 }
@@ -343,7 +351,7 @@ quiet_summary(UNUSED_ARG(void *arg))
     quiet_summary_timer = NULL;         /* spent */
     if (!quiet_count[QUIET_DEADLINE] && !quiet_count[QUIET_FAILED])
         return;                         /* the run is over */
-    log_module(KC_LOG, LOG_WARNING, "In the last %us, %u Keycloak call(s) were answered UNREACHABLE at their deadline (%lu ms) and %u failed without an answer.",
+    log_module(KC_LOG, LOG_WARNING, "In the last %us, %u Keycloak call(s) were answered UNREACHABLE at their deadline (%lu ms) and %u failed without an answer or were refused.",
                QUIET_SUMMARY_SECS, quiet_count[QUIET_DEADLINE], deadline_ms(), quiet_count[QUIET_FAILED]);
     quiet_count[QUIET_DEADLINE] = quiet_count[QUIET_FAILED] = 0;
     quiet_summary_timer = x3_kc_get_event_ops()->timer_add(QUIET_SUMMARY_SECS * 1000UL, quiet_summary, NULL);
@@ -420,7 +428,9 @@ seam_abort_all(void)
 
     while ((r = queue_head) != NULL) {
         queue_remove(r);
-        rec_answer(r, X3KC_UNREACHABLE, NULL, NULL, NULL);
+        /* A queued delete was never sent: "not sent" (BUSY), not
+         * "unconfirmed". */
+        rec_answer(r, r->kind == KIND_DELETE ? X3KC_BUSY : X3KC_UNREACHABLE, NULL, NULL, NULL);
         n++;
     }
     for (r = rec_head; r; r = next) {
@@ -598,10 +608,12 @@ write_outcome(const char *what, const char *uuid, int result)
 {
     enum x3kc_result res = x3kc_map_write(result);
 
-    if (res == X3KC_REJECTED)
-        log_module(KC_LOG, LOG_ERROR, "Keycloak refused X3's service account the %s of user %s: it needs the realm-management role manage-users.",
-                   what, uuid);
-    else if (res == X3KC_UNREACHABLE) {
+    if (res == X3KC_REJECTED) {
+        log_module(KC_LOG, LOG_DEBUG, "Keycloak refused the %s of user %s (kc result %d).", what, uuid, result);
+        if (quiet_note(QUIET_FAILED))
+            log_module(KC_LOG, LOG_ERROR, "Keycloak refused X3's service account the %s of user %s: it needs the realm-management role manage-users; further calls without an answer are counted, one line per %us.",
+                       what, uuid, QUIET_SUMMARY_SECS);
+    } else if (res == X3KC_UNREACHABLE) {
         /* Quietly, as failure_note(): an expiry run during an outage
          * sends up to keycloak_max_pending deletes at once. */
         log_module(KC_LOG, LOG_DEBUG, "Keycloak %s of user %s failed (kc result %d).", what, uuid, result);
@@ -628,6 +640,17 @@ delete_cb(int result, void *data)
     rec_done(r, write_outcome("delete", r->uuid, result), NULL, NULL, NULL);
 }
 
+/* A delete gets its slot: its deadline runs from here. */
+static void
+delete_start(struct x3kc_rec *r)
+{
+    if (rec_arm(r) != 0)
+        return;
+    rec_count(r);
+    if (kc_user_delete(r->uuid, delete_cb, r) != 0)
+        rec_done(r, X3KC_UNREACHABLE, NULL, NULL, NULL);
+}
+
 void
 x3kc_delete(const char *kcid, x3kc_done_cb cb, void *data)
 {
@@ -643,21 +666,20 @@ x3kc_delete(const char *kcid, x3kc_done_cb cb, void *data)
         cb(X3KC_REJECTED, data);
         return;
     }
-    if (seam_full()) {
-        cb(X3KC_BUSY, data);
-        return;
-    }
     if (!(r = rec_new(KIND_DELETE, data))) {
         cb(X3KC_UNREACHABLE, data);
         return;
     }
     r->cb.done = cb;
     memcpy(r->uuid, uuid, sizeof(uuid));
-    if (rec_arm(r) != 0)
+    /* Never BUSY: past the share of the slots it waits its turn (an
+     * expiry run can unregister thousands of handles at once). */
+    if (queue_head || queue_share_full()) {
+        queue_append(r);
+        log_module(KC_LOG, LOG_DEBUG, "Keycloak delete of user %s queued (%u in flight).", r->uuid, inflight);
         return;
-    rec_count(r);
-    if (kc_user_delete(r->uuid, delete_cb, r) != 0)
-        rec_done(r, X3KC_UNREACHABLE, NULL, NULL, NULL);
+    }
+    delete_start(r);
 }
 
 static void
@@ -907,6 +929,20 @@ x3kc_exit(UNUSED_ARG(void *extra))
         r->dead = 1;
         r->answered = 1;
         rec_disarm(r);
+    }
+    {
+        unsigned int deletes = 0;
+
+        for (r = queue_head; r; r = r->qnext)
+            if (r->kind == KIND_DELETE)
+                deletes++;
+        if (deletes) {
+            log_module(KC_LOG, LOG_WARNING, "Exiting with %u Keycloak user delete(s) still waiting their turn; they are not sent, and those users still exist in Keycloak (ids follow at INFO).",
+                       deletes);
+            for (r = queue_head; r; r = r->qnext)
+                if (r->kind == KIND_DELETE)
+                    log_module(KC_LOG, LOG_INFO, "Keycloak delete not sent at exit: user %s.", r->uuid);
+        }
     }
     while (queue_head)
         queue_remove(queue_head);
