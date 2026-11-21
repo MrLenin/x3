@@ -903,6 +903,18 @@ x3kc_set_oper(const char *kcid, int in_group, unsigned int level, x3kc_done_cb c
         cb(X3KC_REJECTED, data);
         return;
     }
+    /* One oper change per Keycloak user reaches kc at a time.  The steps
+     * of two would interleave (one's group change, the other's, then
+     * their attribute writes), and a call answered at its deadline may
+     * still have a request in flight: its record stays until kc's last
+     * callback, and so does this refusal. */
+    for (r = rec_head; r; r = r->next) {
+        if (r->kind == KIND_SET_OPER && !r->dead && !strcmp(r->uuid, uuid)) {
+            log_module(KC_LOG, LOG_INFO, "Keycloak oper level change of user %s refused: an earlier one for that user is still in flight.", uuid);
+            cb(X3KC_BUSY, data);
+            return;
+        }
+    }
     if (seam_full()) {
         cb(X3KC_BUSY, data);
         return;

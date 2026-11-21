@@ -107,7 +107,10 @@ void x3kc_delete(const char *kcid, x3kc_done_cb cb, void *data);
 /* Puts the user in or out of keycloak_oper_group (when set) and writes
  * level to the attribute keycloak_field_oslevel (when set; level 0
  * removes it), in that order.  X3KC_OK only if every configured part
- * succeeded; both keys empty is X3KC_OK without a request. */
+ * succeeded; both keys empty is X3KC_OK without a request.  X3KC_BUSY at
+ * once while an earlier call for the same user still has a request in
+ * flight (even one answered at its deadline): two calls' steps for one
+ * user are never interleaved. */
 void x3kc_set_oper(const char *kcid, int in_group, unsigned int level, x3kc_done_cb cb, void *data);
 
 /* The password grant's kc result as a seam result.  Pure; unit-tested. */

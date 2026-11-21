@@ -400,6 +400,10 @@ static const struct message_entry msgtab[] = {
     { "NSMSG_KC_DELETE_NOT_SENT", "Account %s was removed from X3, but its Keycloak user was not deleted (the account server was busy); delete it there." },
     { "NSMSG_KC_ID_SHARED", "Account $b%s$b shares its Keycloak user with $b%s$b; the Keycloak user was kept." },
     { "NSMSG_KC_CHECKPASS_OFF", "Passwords are checked by the account server; X3 keeps none to compare." },
+    { "NSMSG_KC_LEVEL_PENDING", "Updating the account server for $b%s$b..." },
+    { "NSMSG_KC_LEVEL_SET", "OpServ level of $b%s$b is now %u." },
+    { "NSMSG_KC_LEVEL_IN_PROGRESS", "A level change for $b%s$b is already in progress; try again once it has finished." },
+    { "NSMSG_KC_LEVEL_GONE", "Account $b%s$b was removed or rebound while the account server was being updated; no OpServ level was set in X3." },
     { "NSMSG_REBIND_SHARED", "Keycloak id %s is also bound to account $b%s$b: unregistering either account keeps the Keycloak user while both hold it." },
     { "NSMSG_KC_RENAME_REFUSED", "Accounts cannot be renamed while X3 uses Keycloak." },
     { "NSMSG_KC_UNREGISTER_OFF", "Accounts are removed by network staff, not with this command." },
@@ -1051,6 +1055,155 @@ kc_delete_begin(const char *handle, const char *kcid, struct userNode *asker, st
     kc_delete_head = dp;
     /* The answer may come before this returns (Keycloak off, a bad id). */
     x3kc_delete(dp->kcid, kc_delete_done, dp);
+}
+
+/* An OpServ level change of a bound handle in Keycloak mode (keycloak_
+ * writeback on, keycloak_oper_group or keycloak_field_oslevel set):
+ * Keycloak first (the oper group, then the level attribute, by the stored
+ * id), and X3's level only once Keycloak confirmed.  The record holds the
+ * oper who asked (nickserv_remove_user() detaches them when they quit; the
+ * change is still applied, nobody is told) and the target's handle name,
+ * looked up again at the answer: the handle may be gone, or rebound to
+ * another Keycloak user, by then.  At most one change per handle, and per
+ * Keycloak user, is in flight (a second is refused at once): two handles
+ * bound to the same Keycloak user share its group and attribute, which
+ * show the last change Keycloak confirmed. */
+struct kc_level_pending {
+    struct kc_level_pending *prev, *next;
+    struct userNode *asker;     /* NULL: gone, nobody to tell */
+    struct userNode *bot;       /* the service asked; NULL: gone, answer as nickserv */
+    char *oper;                 /* the asker's account, for the log */
+    char *handle;               /* the target */
+    char kcid[23];              /* the id Keycloak was changed for */
+    char kckey[37];             /* kcid_index_key(kcid) */
+    unsigned int level;
+};
+
+static struct kc_level_pending *kc_level_head;
+
+static void
+kc_level_unlink(struct kc_level_pending *lp)
+{
+    if (lp->next)
+        lp->next->prev = lp->prev;
+    if (lp->prev)
+        lp->prev->next = lp->next;
+    else if (kc_level_head == lp)
+        kc_level_head = lp->next;
+    lp->prev = lp->next = NULL;
+}
+
+static void
+kc_level_free(struct kc_level_pending *lp)
+{
+    free(lp->oper);
+    free(lp->handle);
+    free(lp);
+}
+
+/* A user (or a service) is going away: no level change's answer may reach
+ * it. */
+static void
+kc_level_forget(struct userNode *user)
+{
+    struct kc_level_pending *lp;
+
+    for (lp = kc_level_head; lp; lp = lp->next) {
+        if (lp->asker == user)
+            lp->asker = NULL;
+        if (lp->bot == user)
+            lp->bot = NULL;
+    }
+}
+
+/* The change in flight for this handle or its Keycloak user, if any. */
+static struct kc_level_pending *
+kc_level_in_flight(const struct handle_info *hi, const char *kckey)
+{
+    struct kc_level_pending *lp;
+
+    for (lp = kc_level_head; lp; lp = lp->next)
+        if (!irccasecmp(lp->handle, hi->handle) || !strcmp(lp->kckey, kckey))
+            return lp;
+    return NULL;
+}
+
+static void
+kc_level_done(enum x3kc_result res, void *data)
+{
+    struct kc_level_pending *lp = data;
+    struct userNode *bot = lp->bot ? lp->bot : nickserv;
+    struct handle_info *hi;
+    char key[37];
+
+    kc_level_unlink(lp);
+    if (res == X3KC_OK) {
+        /* By name, then checked against the id Keycloak was changed for:
+         * a handle of that name bound to another Keycloak user (or to
+         * none) is not the account this change was made for. */
+        hi = get_handle_info(lp->handle);
+        if (hi && hi->kc_id)
+            kcid_index_key(hi->kc_id, key);
+        if (hi && hi->kc_id && !strcmp(key, lp->kckey)) {
+            if (hi->opserv_level != lp->level) {
+                log_module(NS_LOG, LOG_INFO, "Account %s setting oper level for account %s to %d (from %d).",
+                           lp->oper, hi->handle, lp->level, hi->opserv_level);
+                hi->opserv_level = lp->level;
+            }
+            if (lp->asker)
+                send_message(lp->asker, bot, "NSMSG_KC_LEVEL_SET", hi->handle, lp->level);
+        } else {
+            log_module(NS_LOG, LOG_WARNING, "Account %s setting oper level for account %s to %u: Keycloak user %s was updated (oper group, level attribute), but the account is gone or no longer bound to that user, so no level was set in X3; check that Keycloak user.",
+                       lp->oper, lp->handle, lp->level, lp->kcid);
+            if (lp->asker)
+                send_message(lp->asker, bot, "NSMSG_KC_LEVEL_GONE", lp->handle);
+        }
+    } else {
+        /* The group part may have been made and the attribute part not
+         * (the seam cannot undo it); a repeat of the change makes both. */
+        log_module(NS_LOG, LOG_WARNING, "Account %s setting oper level for account %s to %u: Keycloak did not confirm it (result %d), so the level in X3 is unchanged; Keycloak user %s may be partly changed until the change is repeated.",
+                   lp->oper, lp->handle, lp->level, (int)res, lp->kcid);
+        if (lp->asker)
+            send_message(lp->asker, bot, res == X3KC_BUSY ? "NSMSG_KC_BUSY" : "NSMSG_KC_FAIL");
+    }
+    kc_level_free(lp);
+}
+
+/* Starts the Keycloak side of a level change of a bound handle and tells
+ * the oper; X3's level is set by kc_level_done() on Keycloak's OK. */
+static void
+kc_level_begin(struct userNode *user, struct userNode *bot, struct handle_info *target, unsigned int new_level)
+{
+    struct kc_level_pending *lp;
+    char key[37];
+
+    kcid_index_key(target->kc_id, key);
+    if ((lp = kc_level_in_flight(target, key))) {
+        send_message(user, bot, "NSMSG_KC_LEVEL_IN_PROGRESS", lp->handle);
+        return;
+    }
+    if (!(lp = calloc(1, sizeof(*lp))) || !(lp->handle = strdup(target->handle))
+        || !(lp->oper = strdup(user->handle_info->handle))) {
+        if (lp)
+            kc_level_free(lp);
+        log_module(NS_LOG, LOG_ERROR, "Account %s setting oper level for account %s: out of memory; nothing changed.",
+                   user->handle_info->handle, target->handle);
+        send_message(user, bot, "NSMSG_KC_FAIL");
+        return;
+    }
+    lp->asker = user;
+    lp->bot = bot;
+    safestrncpy(lp->kcid, target->kc_id, sizeof(lp->kcid));
+    memcpy(lp->kckey, key, sizeof(lp->kckey));
+    lp->level = new_level;
+    lp->next = kc_level_head;
+    if (kc_level_head)
+        kc_level_head->prev = lp;
+    kc_level_head = lp;
+    send_message(user, bot, "NSMSG_KC_LEVEL_PENDING", target->handle);
+    /* The answer may come before this returns (busy, Keycloak off). */
+    x3kc_set_oper(lp->kcid, new_level > nickserv_conf.keycloak_oper_group_level, new_level,
+                  kc_level_done, lp);
 }
 #endif /* WITH_KEYCLOAK */
 
@@ -5170,9 +5323,17 @@ static OPTION_FUNC(opt_karma)
     return 1;
 }
 
-/* Called from opserv from cmd_access */
+/* Called from opserv from cmd_access, and from opt_level.  Returns 1 if
+ * the level changed now.  *deferred (when deferred is not NULL) is set to
+ * 1 when this has given the oper the outcome itself -- a Keycloak-mode
+ * change of a bound handle, which is started here, reported and applied
+ * when Keycloak answers (returning 0), or refused because one is in
+ * flight -- so the caller adds no level line (it would show the old
+ * level). */
 int
-oper_try_set_access(struct userNode *user, struct userNode *bot, struct handle_info *target, unsigned int new_level) {
+oper_try_set_access(struct userNode *user, struct userNode *bot, struct handle_info *target, unsigned int new_level, int *deferred) {
+    if (deferred)
+        *deferred = 0;
     if (!oper_has_access(user, bot, nickserv_conf.modoper_level, 0))
         return 0;
     if ((user->handle_info->opserv_level < target->opserv_level)
@@ -5191,6 +5352,22 @@ oper_try_set_access(struct userNode *user, struct userNode *bot, struct handle_i
         send_message(user, bot, "MSG_STUPID_ACCESS_CHANGE");
         return 0;
     }
+#ifdef WITH_KEYCLOAK
+    /* Keycloak first, X3 once Keycloak confirmed (even for the level X3
+     * has already: that puts Keycloak back in step).  A handle with no
+     * Keycloak id changes in X3 only, as with no directory; a name is
+     * never looked up. */
+    if (nickserv_conf.keycloak_enable && nickserv_conf.keycloak_writeback
+        && (*nickserv_conf.keycloak_oper_group || *nickserv_conf.keycloak_field_oslevel)) {
+        if (target->kc_id) {
+            kc_level_begin(user, bot, target, new_level);
+            if (deferred)
+                *deferred = 1;
+            return 0;
+        }
+        send_message(user, bot, "NSMSG_KC_UNBOUND", target->handle);
+    }
+#endif
 #ifdef WITH_LDAP
     if(nickserv_conf.ldap_enable && *(nickserv_conf.ldap_oper_group_dn) && *(nickserv_conf.ldap_admin_dn)) {
         int rc;
@@ -5221,7 +5398,7 @@ oper_try_set_access(struct userNode *user, struct userNode *bot, struct handle_i
 
 static OPTION_FUNC(opt_level)
 {
-    int res;
+    int res, deferred = 0;
 
     if (!override) {
         if (!(noreply))
@@ -5229,8 +5406,8 @@ static OPTION_FUNC(opt_level)
 	return 0;
     }
 
-    res = (argc > 1) ? oper_try_set_access(user, nickserv, hi, strtoul(argv[1], NULL, 0)) : 0;
-    if (!(noreply))
+    res = (argc > 1) ? oper_try_set_access(user, nickserv, hi, strtoul(argv[1], NULL, 0), &deferred) : 0;
+    if (!(noreply) && !deferred)
         reply("NSMSG_SET_LEVEL", hi->opserv_level);
     return res;
 }
@@ -7759,6 +7936,7 @@ nickserv_remove_user(struct userNode *user, UNUSED_ARG(struct userNode *killer),
      * look-up, nor an unregister's Keycloak delete. */
     auth_pending_forget(user);
     kc_delete_forget(user);
+    kc_level_forget(user);
 #ifdef WITH_PROTOCOL_P10
     stamp_pending_forget(user);
 #endif
@@ -8315,6 +8493,11 @@ nickserv_db_cleanup(UNUSED_ARG(void* extra))
         struct kc_delete_pending *dp = kc_delete_head;
         kc_delete_unlink(dp);
         kc_delete_free(dp);
+    }
+    while (kc_level_head) {
+        struct kc_level_pending *lp = kc_level_head;
+        kc_level_unlink(lp);
+        kc_level_free(lp);
     }
     timeq_del(0, kc_delete_summary, NULL, TIMEQ_IGNORE_WHEN);
     kc_delete_summary_armed = 0;
