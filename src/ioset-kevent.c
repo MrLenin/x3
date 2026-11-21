@@ -119,12 +119,19 @@ ioset_kevent_loop(struct timeval *timeout)
     }
     now = time(NULL) + clock_skew;
 
-    /* Process the events we got. */
+    /* Process the events we got.  events[] holds io_fd pointers, and one
+     * fd can have both a read and a write entry.  An io_fd closed by an
+     * earlier entry stays allocated until ioset_dispatch_end(), and
+     * ioset_events() skips it; if its fd number is reused meanwhile, the
+     * new io_fd is a new registration whose events come from the next
+     * kevent(). */
+    ioset_dispatch_begin();
     for (ii = 0; ii < res; ++ii) {
 	is_write = events[ii].filter == EVFILT_WRITE;
 	is_read = events[ii].filter == EVFILT_READ;
 	ioset_events(events[ii].udata, is_read, is_write);
     }
+    ioset_dispatch_end();
 
     return 0;
 }

@@ -112,10 +112,16 @@ ioset_epoll_loop(struct timeval *timeout)
         return 1;
     }
 
+    /* evts[] holds io_fd pointers.  One closed by an earlier event of this
+     * batch stays allocated until ioset_dispatch_end(), and ioset_events()
+     * skips it; if its fd number is reused meanwhile, the new io_fd is a
+     * new registration whose events come from the next epoll_wait(). */
+    ioset_dispatch_begin();
     for (ii = 0; ii < res; ++ii) {
         events = evts[ii].events;
         ioset_events(evts[ii].data.ptr, (events & (EPOLLIN | EPOLLHUP)), (events & EPOLLOUT));
     }
+    ioset_dispatch_end();
 
     return 0;
 }
