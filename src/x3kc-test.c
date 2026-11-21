@@ -251,6 +251,54 @@ test_seam(void)
     assert(x3kc_failed_password(X3KC_NOT_FOUND) == 0);
     assert(x3kc_failed_password(X3KC_REJECTED) == 0);
 }
+
+/* What the answer to a stamp's look-up does (auto-create, Task 7). */
+static void
+test_stamp_step(void)
+{
+    const char *A = "a6e4EJ2tEdGAtADAT9QwyA", *B = "BBBBBBBBBBBBBBBBBBBBBB";
+    static const enum x3kc_result all[] = {
+        X3KC_OK, X3KC_BAD_PASSWORD, X3KC_DISABLED, X3KC_NOT_SET_UP,
+        X3KC_NOT_FOUND, X3KC_REJECTED, X3KC_BUSY, X3KC_UNREACHABLE
+    };
+    unsigned int i;
+
+    /* The user left, or is logged in to X3 by now: nothing, whatever the
+     * answer, whatever the handle. */
+    for (i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        assert(x3kc_stamp_step(all[i], 0, 0, "", A, 0) == X3KC_STAMP_DROP);
+        assert(x3kc_stamp_step(all[i], 0, 0, A, A, 1) == X3KC_STAMP_DROP);
+        assert(x3kc_stamp_step(all[i], 1, 1, "", A, 0) == X3KC_STAMP_DROP);
+        assert(x3kc_stamp_step(all[i], 1, 1, A, B, 1) == X3KC_STAMP_DROP);
+    }
+    /* Keycloak has no such user: unknown, handle or not (a handle made
+     * meanwhile came from a login Keycloak confirmed: still not this
+     * stamp's business to bind without Keycloak's word). */
+    assert(x3kc_stamp_step(X3KC_NOT_FOUND, 1, 0, "", NULL, 0) == X3KC_STAMP_UNKNOWN);
+    assert(x3kc_stamp_step(X3KC_NOT_FOUND, 1, 0, A, NULL, 1) == X3KC_STAMP_UNKNOWN);
+    /* No answer (outage, deadline, busy) or one a look-up never gets:
+     * left for the next event. */
+    assert(x3kc_stamp_step(X3KC_UNREACHABLE, 1, 0, "", NULL, 0) == X3KC_STAMP_RETRY_LATER);
+    assert(x3kc_stamp_step(X3KC_BUSY, 1, 0, A, NULL, 0) == X3KC_STAMP_RETRY_LATER);
+    assert(x3kc_stamp_step(X3KC_REJECTED, 1, 0, "", NULL, 1) == X3KC_STAMP_RETRY_LATER);
+    assert(x3kc_stamp_step(X3KC_BAD_PASSWORD, 1, 0, "", NULL, 0) == X3KC_STAMP_RETRY_LATER);
+    /* X3KC_OK without an id never counts as a confirmation. */
+    assert(x3kc_stamp_step(X3KC_OK, 1, 0, "", NULL, 0) == X3KC_STAMP_RETRY_LATER);
+    assert(x3kc_stamp_step(X3KC_OK, 1, 0, "", "", 0) == X3KC_STAMP_RETRY_LATER);
+    /* An announced id must be the one Keycloak has under that name; a
+     * mismatch is ignored even when a handle exists by now (it must not
+     * reach the id decision, which could reset that handle). */
+    assert(x3kc_stamp_step(X3KC_OK, 1, 0, B, A, 0) == X3KC_STAMP_ID_MISMATCH);
+    assert(x3kc_stamp_step(X3KC_OK, 1, 0, B, A, 1) == X3KC_STAMP_ID_MISMATCH);
+    /* Confirmed, a handle made meanwhile: the normal path (id decision). */
+    assert(x3kc_stamp_step(X3KC_OK, 1, 0, A, A, 1) == X3KC_STAMP_KNOWN);
+    assert(x3kc_stamp_step(X3KC_OK, 1, 0, "", A, 1) == X3KC_STAMP_KNOWN);
+    assert(x3kc_stamp_step(X3KC_OK, 1, 0, NULL, A, 1) == X3KC_STAMP_KNOWN);
+    /* Confirmed, still no handle: create it. */
+    assert(x3kc_stamp_step(X3KC_OK, 1, 0, A, A, 0) == X3KC_STAMP_CREATE);
+    assert(x3kc_stamp_step(X3KC_OK, 1, 0, "", A, 0) == X3KC_STAMP_CREATE);
+    assert(x3kc_stamp_step(X3KC_OK, 1, 0, NULL, A, 0) == X3KC_STAMP_CREATE);
+}
 #endif /* WITH_KEYCLOAK */
 
 /* The Keycloak-id decision a login makes once the account name is known to
@@ -294,7 +342,8 @@ int main(void)
     test_kcid_decide();
 #ifdef WITH_KEYCLOAK
     test_seam();
-    puts("x3kc-test: ok (kcid, seam)");
+    test_stamp_step();
+    puts("x3kc-test: ok (kcid, seam, stamp)");
 #else
     puts("x3kc-test: ok (kcid; built without Keycloak)");
 #endif

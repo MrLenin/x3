@@ -390,6 +390,7 @@ static const struct message_entry msgtab[] = {
     { "NSMSG_KC_DISABLED", "That account is disabled." },
     { "NSMSG_KC_NOT_SET_UP", "That account is not fully set up: %s" },
     { "NSMSG_KC_PENDING", "A login for this connection is already in progress." },
+    { "NSMSG_KC_NO_EMAIL", "Your account has no email address at the account server, and this network requires one. Add one there, then log in again." },
     { "NSMSG_RECLAIMED_NONE", "You cannot manually reclaim a nick." },
     { "NSMSG_RECLAIMED_WARN", "Sent a request for %s to change their nick." },
     { "NSMSG_RECLAIMED_SVSNICK", "Forcibly changed %s's nick." },
@@ -1401,13 +1402,19 @@ set_user_handle_info(struct userNode *user, struct handle_info *hi, int stamp)
     }
 }
 
+/* nickserv_register() and nickserv_register_local(): ldap_add says whether
+ * the directory step (ldap_writeback) runs. */
 static struct handle_info*
-nickserv_register(struct userNode *user, struct userNode *settee, const char *handle, const char *passwd, int no_auth)
+nickserv_register_common(struct userNode *user, struct userNode *settee, const char *handle,
+                         const char *passwd, int no_auth, int ldap_add)
 {
     struct handle_info *hi;
     struct nick_info *ni;
     char crypted[MD5_CRYPT_LENGTH] = "";
 
+#ifndef WITH_LDAP
+    (void)ldap_add;
+#endif
     if ((hi = dict_find(nickserv_handle_dict, handle, NULL))) {
         if(user)
 	  send_message(user, nickserv, "NSMSG_HANDLE_EXISTS", handle);
@@ -1433,7 +1440,7 @@ nickserv_register(struct userNode *user, struct userNode *settee, const char *ha
      * If the user already exists in LDAP (e.g., from LDAP login flow),
      * LDAP_ALREADY_EXISTS is returned and we continue normally.
      */
-    if(nickserv_conf.ldap_enable && nickserv_conf.ldap_admin_dn && nickserv_conf.ldap_writeback) {
+    if(ldap_add && nickserv_conf.ldap_enable && nickserv_conf.ldap_admin_dn && nickserv_conf.ldap_writeback) {
         int rc;
         rc = ldap_do_add(handle, (no_auth || !passwd ? NULL : crypted), NULL);
         if(LDAP_SUCCESS != rc && LDAP_ALREADY_EXISTS != rc ) {
@@ -1495,6 +1502,31 @@ nickserv_register(struct userNode *user, struct userNode *settee, const char *ha
       }
     }
     return hi;
+}
+
+#ifdef WITH_KEYCLOAK
+/* Registers handle in X3 alone: what nickserv_register() does, without the
+ * directory step (no LDAP add).  The registration date is now (the LDAP
+ * creation time is read only with ldap_enable, which Keycloak mode never
+ * has).  A NULL passwd gives the handle an empty hash -- which no password
+ * matches -- and skips the password rules: Keycloak mode's auto-create,
+ * where the password is Keycloak's.  With user and settee NULL nothing is
+ * sent to anyone and nobody is logged in. */
+static struct handle_info *
+nickserv_register_local(struct userNode *user, struct userNode *settee, const char *handle,
+                        const char *passwd, int no_auth)
+{
+    return nickserv_register_common(user, settee, handle, passwd, no_auth, 0);
+}
+#endif
+
+/* REGISTER / OREGISTER and LDAP's auto-create: nickserv_register_local()
+ * plus, with ldap_enable and ldap_writeback, the directory add (before the
+ * handle is made; a failure there refuses the registration). */
+static struct handle_info*
+nickserv_register(struct userNode *user, struct userNode *settee, const char *handle, const char *passwd, int no_auth)
+{
+    return nickserv_register_common(user, settee, handle, passwd, no_auth, 1);
 }
 
 static void
@@ -2817,6 +2849,68 @@ nickserv_kc_refresh_email(struct handle_info *hi, const char *email)
         SyncLog("EMAILCHANGE %s %s", hi->handle, email);
 }
 
+/* Auto-create (keycloak_autocreate): Keycloak has confirmed that the
+ * account `name` exists, as the user with id kcid -- it accepted a
+ * password for it, or answered a look-up for a stamp with it -- and X3 has
+ * no handle of that name.  The handle is made under exactly that name if
+ * X3's own rules allow it (is_valid_handle(): length, characters,
+ * valid_handle_regex, reserved names), bound to kcid at once, with
+ * Keycloak's email address (already checked by the seam) and no password
+ * hash; its hostmask is a new owner's (nickserv_new_owner_masks(): *@* with
+ * default_hostmask, else the owner's host -- owner, or for a login that has
+ * no user yet the request's owner_userhost).  With email_required, an
+ * account without an address is not created, as LDAP's auto-create
+ * refuses one whose address it cannot read.  Nobody is logged in here.
+ *
+ * Returns the handle, or NULL with *refusal (if given) set to the AuthServ
+ * reply for the refusal; the refusal is logged here, once, naming who
+ * (the user's nick, or LOC_WHO). */
+static struct handle_info *
+nickserv_kc_autocreate(const char *name, const char *kcid, const char *email,
+                       struct userNode *owner, const char *owner_userhost,
+                       const char *who, const char **refusal)
+{
+    struct handle_info *hi;
+
+    if (refusal)
+        *refusal = NULL;
+    if (!nickserv_conf.keycloak_enable || !nickserv_conf.keycloak_autocreate
+        || !name || !kcid || !*kcid || dict_find(nickserv_handle_dict, name, NULL))
+        return NULL;            /* callers check all of this; never create twice */
+    if (!is_valid_handle(name) || strchr(name, '<') || strchr(name, '>')) {
+        log_module(NS_LOG, LOG_WARNING, "%s: Keycloak account %s (id %s) has a name X3 does not allow for an account; no handle created.",
+                   who, name, kcid);
+        if (refusal)
+            *refusal = "NSMSG_BAD_HANDLE";
+        return NULL;
+    }
+    if (nickserv_conf.email_required && !email) {
+        log_module(NS_LOG, LOG_WARNING, "%s: Keycloak account %s (id %s) has no email address and email_required is on; no handle created.",
+                   who, name, kcid);
+        if (refusal)
+            *refusal = "NSMSG_KC_NO_EMAIL";
+        return NULL;
+    }
+    if (!(hi = nickserv_register_local(NULL, NULL, name, NULL, 0))) {
+        log_module(NS_LOG, LOG_WARNING, "%s: could not create the handle for Keycloak account %s (id %s).",
+                   who, name, kcid);
+        if (refusal)
+            *refusal = "NSMSG_BAD_HANDLE";
+        return NULL;
+    }
+    nickserv_new_owner_masks(hi, owner, owner_userhost);
+    hi->kc_id = strdup(kcid);
+    if (email)
+        nickserv_set_email_addr(hi, email);
+    /* As the reset's REGISTER line: * for the hash X3 does not have, @ for
+     * no address, the owner's info line last. */
+    if (nickserv_conf.sync_log)
+        SyncLog("REGISTER %s * %s %s", hi->handle, email ? email : "@", owner ? owner->info : "*");
+    log_module(NS_LOG, LOG_INFO, "%s: created handle %s for Keycloak account %s (id %s).",
+               who, hi->handle, name, kcid);
+    return hi;
+}
+
 /* A login-on-connect or SASL PLAIN login waiting for Keycloak.  There is no
  * user yet: cb and data say where the answer goes (the caller looks its own
  * party up again when it comes).  No copy of the password. */
@@ -2887,8 +2981,13 @@ loc_auth_kc_accepted(struct loc_pending *lp, const char *kcid, const char *email
     enum kcid_verdict verdict;
     int adopt = 0;
 
-    /* No handle: refused here (creating one is a separate step). */
-    if (!(hi = dict_find(nickserv_handle_dict, lp->handle, NULL)))
+    /* No handle (any more, or yet): Keycloak has just confirmed the
+     * account, so with keycloak_autocreate it is made now, bound to kcid
+     * (the id decision below then passes).  A second login for the same
+     * new name finds it here and goes the normal way. */
+    if (!(hi = dict_find(nickserv_handle_dict, lp->handle, NULL))
+        && !(hi = nickserv_kc_autocreate(lp->handle, kcid, email, NULL, lp->userhost,
+                                         LOC_WHO, NULL)))
         return NULL;
     verdict = handle_kcid_decide(hi, kcid);
     switch (verdict) {
@@ -3197,9 +3296,29 @@ auth_finish(struct userNode *user, struct userNode *bot, const char *handle,
         }
         else {
 #endif
-             /* (Keycloak mode: creating the handle is a separate step.) */
-             send_message(user, bot, "NSMSG_HANDLE_NOT_FOUND");
-             return NULL;
+#ifdef WITH_KEYCLOAK
+             /* Keycloak accepted the password for an account X3 has no
+              * handle for: with keycloak_autocreate it is made now, bound
+              * to kcid (the id decision below then passes).  A second AUTH
+              * for the same new name finds it above and goes the normal
+              * way. */
+             if (kc_mode && res == X3KC_OK && kcid && nickserv_conf.keycloak_autocreate) {
+                 const char *refusal;
+
+                 hi = nickserv_kc_autocreate(handle, kcid, email, user, NULL, user->nick, &refusal);
+                 if (!hi) {
+                     if (refusal && !strcmp(refusal, "NSMSG_BAD_HANDLE"))
+                         send_message(user, bot, refusal, handle);
+                     else
+                         send_message(user, bot, refusal ? refusal : "NSMSG_HANDLE_NOT_FOUND");
+                     return NULL;
+                 }
+             } else
+#endif
+             {
+                 send_message(user, bot, "NSMSG_HANDLE_NOT_FOUND");
+                 return NULL;
+             }
 #ifdef WITH_LDAP
         }
 #endif
@@ -6645,13 +6764,180 @@ new_user_event(struct userNode *user, void *extra) {
     return check_user_nick(user, extra);
 }
 
+#if defined(WITH_KEYCLOAK) && defined(WITH_PROTOCOL_P10)
+void handle_account(struct userNode *user, const char *stamp);
+
+/* An account stamp (AC R / AC M, or +r in a burst) for a name X3 has no
+ * handle for, with keycloak_autocreate on: Keycloak is asked whether the
+ * account exists (a queued look-up: a stamp has nobody to answer, and a
+ * netjoin can bring many) before anything is created.  The record holds
+ * the user, not a numeric (see struct auth_pending), and is detached --
+ * `user` set to NULL -- when the user goes (nickserv_remove_user()), when
+ * the ircd stamps the user again (handle_account(): the new stamp is
+ * decided on its own) and when it takes the account away (AC U / AC M:
+ * nickserv_unbind_user()).  The seam answers exactly once; the answer for
+ * a detached record is dropped.  The stamp itself is kept as it came, to be
+ * handed to handle_account() again should a handle of that name exist by
+ * the time Keycloak answers. */
+struct stamp_pending {
+    struct stamp_pending *prev, *next;
+    struct userNode *user;      /* NULL: gone or superseded, drop the answer */
+    char *account;              /* the stamped name */
+    unsigned long timestamp;    /* the stamp's, 0 = none */
+    char wire_id[23];           /* the announced Keycloak id, "" = none */
+};
+
+static struct stamp_pending *stamp_pending_head;
+
+static void
+stamp_pending_unlink(struct stamp_pending *sp)
+{
+    if (sp->next)
+        sp->next->prev = sp->prev;
+    if (sp->prev)
+        sp->prev->next = sp->next;
+    else if (stamp_pending_head == sp)
+        stamp_pending_head = sp->next;
+    sp->prev = sp->next = NULL;
+}
+
+static void
+stamp_pending_free(struct stamp_pending *sp)
+{
+    free(sp->account);
+    free(sp);
+}
+
+/* No stamp look-up in flight may reach this user any more. */
+static void
+stamp_pending_forget(struct userNode *user)
+{
+    struct stamp_pending *sp;
+
+    for (sp = stamp_pending_head; sp; sp = sp->next)
+        if (sp->user == user)
+            sp->user = NULL;
+}
+
+/* Look-ups for stamps that got no answer (an outage, the deadline) are
+ * logged quietly: a netjoin can bring hundreds.  The first of a run gets
+ * its own line, then at most one line per STAMP_SUMMARY_SECS with the
+ * count since. */
+#define STAMP_SUMMARY_SECS 10
+static unsigned int stamp_unanswered_quiet;
+static int stamp_summary_armed;
+
+static void
+stamp_summary(UNUSED_ARG(void *data))
+{
+    stamp_summary_armed = 0;
+    if (!stamp_unanswered_quiet)
+        return;                 /* the run is over */
+    log_module(MAIN_LOG, LOG_WARNING, "%u more account stamp(s) in the last %us could not be checked with Keycloak; those users stay unbound in X3 until they log in again or are stamped again.",
+               stamp_unanswered_quiet, STAMP_SUMMARY_SECS);
+    stamp_unanswered_quiet = 0;
+    timeq_add(now + STAMP_SUMMARY_SECS, stamp_summary, NULL);
+    stamp_summary_armed = 1;
+}
+
+static void
+stamp_unanswered_note(const struct stamp_pending *sp, struct userNode *user, enum x3kc_result res)
+{
+    if (stamp_summary_armed) {
+        stamp_unanswered_quiet++;
+        return;
+    }
+    log_module(MAIN_LOG, LOG_WARNING, "Keycloak could not be asked about the account stamp %s of %s (result %d): left unbound in X3 until the user logs in again or is stamped again; further such stamps are counted, one line per %us.",
+               sp->account, user->nick, (int)res, STAMP_SUMMARY_SECS);
+    timeq_add(now + STAMP_SUMMARY_SECS, stamp_summary, NULL);
+    stamp_summary_armed = 1;
+}
+
+/* Keycloak's answer to a stamp's look-up (x3kc_stamp_step() decides). */
+static void
+stamp_lookup_done(enum x3kc_result res, const char *kcid, const char *email, void *data)
+{
+    struct stamp_pending *sp = data;
+    struct userNode *user = sp->user;
+    struct handle_info *hi;
+    char stamp[MAXLEN];
+
+    stamp_pending_unlink(sp);
+    if (user && user->dead)
+        user = NULL;
+    hi = dict_find(nickserv_handle_dict, sp->account, NULL);
+    switch (x3kc_stamp_step(res, user != NULL, user && user->handle_info,
+                            sp->wire_id, kcid, hi != NULL)) {
+    case X3KC_STAMP_DROP:
+        log_module(MAIN_LOG, LOG_DEBUG, "Account stamp %s: the user left, was stamped again or logged in before Keycloak answered (result %d); answer dropped.",
+                   sp->account, (int)res);
+        break;
+    case X3KC_STAMP_UNKNOWN:
+        log_module(MAIN_LOG, LOG_WARNING, "%s had unknown account stamp %s.", user->nick, sp->account);
+        break;
+    case X3KC_STAMP_RETRY_LATER:
+        stamp_unanswered_note(sp, user, res);
+        break;
+    case X3KC_STAMP_ID_MISMATCH:
+        log_module(MAIN_LOG, LOG_WARNING, "%s was stamped with account %s and Keycloak id %s, but Keycloak's user of that name has id %s; stamp ignored.",
+                   user->nick, sp->account, sp->wire_id, kcid);
+        break;
+    case X3KC_STAMP_KNOWN:
+        /* Made meanwhile (a login Keycloak confirmed): the stamp as it
+         * came, the way of a stamp for a known handle.  With no id
+         * announced, the id Keycloak just gave stands in for one, so the
+         * id decision has something to decide on. */
+        snprintf(stamp, sizeof(stamp), "%s:%lu:%s", sp->account, sp->timestamp,
+                 sp->wire_id[0] ? sp->wire_id : kcid);
+        handle_account(user, stamp);
+        break;
+    case X3KC_STAMP_CREATE:
+        if ((hi = nickserv_kc_autocreate(sp->account, kcid, email, user, NULL, user->nick, NULL)))
+            set_user_handle_info(user, hi, 0);
+        break;
+    }
+    stamp_pending_free(sp);
+}
+
+/* handle_account() for a name X3 has no handle for, in Keycloak mode with
+ * keycloak_autocreate: start the look-up and return.  Names X3 would not
+ * register are not looked up. */
+static void
+stamp_lookup_begin(struct userNode *user, const char *account, unsigned long timestamp,
+                   const char *wire_id)
+{
+    struct stamp_pending *sp;
+
+    if (!is_valid_handle(account) || strchr(account, '<') || strchr(account, '>')) {
+        log_module(NS_LOG, LOG_WARNING, "%s: account stamp %s is a name X3 does not allow for an account; no handle created.",
+                   user->nick, account);
+        return;
+    }
+    sp = calloc(1, sizeof(*sp));
+    sp->user = user;
+    sp->account = strdup(account);
+    sp->timestamp = timestamp;
+    safestrncpy(sp->wire_id, wire_id, sizeof(sp->wire_id));
+    sp->next = stamp_pending_head;
+    if (stamp_pending_head)
+        stamp_pending_head->prev = sp;
+    stamp_pending_head = sp;
+    /* Queued, never refused as busy; may be answered before it returns. */
+    x3kc_lookup(account, 1, stamp_lookup_done, sp);
+}
+#endif /* WITH_KEYCLOAK && WITH_PROTOCOL_P10 */
+
 /* Drop the user's handle binding because the ircd removed or changed the
  * account (AC U / AC M).  FLAGS_STAMPED is the caller's: AC U clears it,
  * since the ircd no longer holds an account for the user; AC M keeps it,
- * since the ircd holds the new one. */
+ * since the ircd holds the new one.  A stamp look-up still in flight for
+ * the user is for the account it no longer has: dropped. */
 void
 nickserv_unbind_user(struct userNode *user)
 {
+#if defined(WITH_KEYCLOAK) && defined(WITH_PROTOCOL_P10)
+    stamp_pending_forget(user);
+#endif
     if (user->handle_info)
         set_user_handle_info(user, NULL, 0);
 }
@@ -6779,6 +7065,11 @@ handle_account(struct userNode *user, const char *stamp)
     char wire_id[23] = "";            /* compact Keycloak id, "" = none */
     char *colon2;
 
+#ifdef WITH_KEYCLOAK
+    /* A new stamp is decided on its own: a look-up still in flight for an
+     * earlier one of this user's is dropped when it answers. */
+    stamp_pending_forget(user);
+#endif
     colon = strchr(stamp, ':');
     if(colon && colon[1])
     {
@@ -6895,6 +7186,17 @@ handle_account(struct userNode *user, const char *stamp)
     }
 #endif
 
+#if defined(WITH_KEYCLOAK) && defined(WITH_PROTOCOL_P10)
+    /* Keycloak mode, a name X3 has no handle for: with keycloak_autocreate
+     * Keycloak is asked first, and the handle is made, bound to the user's
+     * Keycloak id, only when it confirms the account (stamp_lookup_done()).
+     * Meanwhile the user is logged in at the ircd and nobody to X3. */
+    if (!hi && nickserv_conf.keycloak_enable && nickserv_conf.keycloak_autocreate) {
+        stamp_lookup_begin(user, stamp, (unsigned long)timestamp, wire_id);
+        return;
+    }
+#endif
+
     if (hi) {
         if (HANDLE_FLAGGED(hi, SUSPENDED)) {
             return;
@@ -6936,8 +7238,12 @@ nickserv_remove_user(struct userNode *user, UNUSED_ARG(struct userNode *killer),
     timeq_del(0, nickserv_reclaim_p, user, TIMEQ_IGNORE_WHEN);
 #ifdef WITH_KEYCLOAK
     /* Before the userNode is freed: an AUTH still waiting for Keycloak
-     * must not reach it, nor whoever gets its numeric next. */
+     * must not reach it, nor whoever gets its numeric next; nor a stamp
+     * look-up. */
     auth_pending_forget(user);
+#ifdef WITH_PROTOCOL_P10
+    stamp_pending_forget(user);
+#endif
 #endif
     set_user_handle_info(user, NULL, 0);
 }
@@ -7499,6 +7805,16 @@ nickserv_db_cleanup(UNUSED_ARG(void* extra))
             sasl_login_free(lp->data);
         loc_pending_free(lp);
     }
+#ifdef WITH_PROTOCOL_P10
+    while (stamp_pending_head) {
+        struct stamp_pending *sp = stamp_pending_head;
+        stamp_pending_unlink(sp);
+        stamp_pending_free(sp);
+    }
+    timeq_del(0, stamp_summary, NULL, TIMEQ_IGNORE_WHEN);
+    stamp_summary_armed = 0;
+    stamp_unanswered_quiet = 0;
+#endif
 #endif
     unreg_del_user_func(nickserv_remove_user, NULL);
     unreg_sasl_input_func(handle_sasl_input, NULL);

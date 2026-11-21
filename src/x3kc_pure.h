@@ -101,4 +101,30 @@ int x3kc_safe_id(const char *id);
  * allocation failed. */
 int x3kc_repr_set_level(json_t *repr, const char *attr, unsigned int level);
 
+/* What the answer to the Keycloak look-up for an account stamp does
+ * (handle_account(), for a name X3 had no handle for, with
+ * keycloak_autocreate on). */
+enum x3kc_stamp_step {
+    X3KC_STAMP_DROP,            /* the user left, or is logged in to X3 by now: nothing */
+    X3KC_STAMP_UNKNOWN,         /* Keycloak has no user of that name: unknown stamp, as before */
+    X3KC_STAMP_RETRY_LATER,     /* no usable answer (outage, deadline, ...): the user stays
+                                 * unbound in X3; the next event for it tries again */
+    X3KC_STAMP_ID_MISMATCH,     /* the stamp announced another id than Keycloak's user of
+                                 * that name has: ignored (and logged) */
+    X3KC_STAMP_KNOWN,           /* a handle of that name was made meanwhile: the stamp goes
+                                 * the way of one for a known handle (the id decision) */
+    X3KC_STAMP_CREATE           /* confirmed and still no handle: create it, bind the user */
+};
+
+/* The step for look-up answer res (found_id: the id it carries, if any),
+ * given whether the stamped user is still connected (user_present) and
+ * already logged in to X3 (user_authed), the id the stamp announced
+ * (announced_id; NULL or "" for none) and whether X3 has a handle of the
+ * name now (handle_exists).  Only X3KC_OK with a non-empty id confirms the
+ * account; an announced id is compared before anything else is done with
+ * the confirmation. */
+enum x3kc_stamp_step x3kc_stamp_step(enum x3kc_result res, int user_present, int user_authed,
+                                     const char *announced_id, const char *found_id,
+                                     int handle_exists);
+
 #endif /* X3KC_PURE_H */

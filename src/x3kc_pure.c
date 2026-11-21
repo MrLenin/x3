@@ -296,6 +296,21 @@ x3kc_repr_set_level(json_t *repr, const char *attr, unsigned int level)
     return 0;
 }
 
+enum x3kc_stamp_step
+x3kc_stamp_step(enum x3kc_result res, int user_present, int user_authed,
+                const char *announced_id, const char *found_id, int handle_exists)
+{
+    if (!user_present || user_authed)
+        return X3KC_STAMP_DROP;
+    if (res == X3KC_NOT_FOUND)
+        return X3KC_STAMP_UNKNOWN;
+    if (res != X3KC_OK || !found_id || !*found_id)
+        return X3KC_STAMP_RETRY_LATER;
+    if (announced_id && *announced_id && strcmp(announced_id, found_id))
+        return X3KC_STAMP_ID_MISMATCH;
+    return handle_exists ? X3KC_STAMP_KNOWN : X3KC_STAMP_CREATE;
+}
+
 #else /* !WITH_KEYCLOAK */
 
 /* ISO C wants something in a translation unit. */
