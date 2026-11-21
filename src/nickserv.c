@@ -6829,36 +6829,43 @@ stamp_pending_forget(struct userNode *user)
             sp->user = NULL;
 }
 
-/* Look-ups for stamps that got no answer (an outage, the deadline) are
- * logged quietly: a netjoin can bring hundreds.  The first of a run gets
- * its own line, then at most one line per STAMP_SUMMARY_SECS with the
- * count since. */
+/* Stamps that leave a user unbound in bulk are logged quietly: a netjoin
+ * can bring hundreds.  Two kinds: look-ups that got no answer (an outage,
+ * the deadline), and X3's own old stamps (no id, a non-zero timestamp) for
+ * a handle X3 no longer has.  The first of a run gets its own line, then
+ * at most one line per STAMP_SUMMARY_SECS with the counts since. */
 #define STAMP_SUMMARY_SECS 10
-static unsigned int stamp_unanswered_quiet;
+enum stamp_unbound { STAMP_UNANSWERED, STAMP_OLD };
+static unsigned int stamp_quiet[2];
 static int stamp_summary_armed;
 
 static void
 stamp_summary(UNUSED_ARG(void *data))
 {
     stamp_summary_armed = 0;
-    if (!stamp_unanswered_quiet)
+    if (!stamp_quiet[STAMP_UNANSWERED] && !stamp_quiet[STAMP_OLD])
         return;                 /* the run is over */
-    log_module(MAIN_LOG, LOG_WARNING, "%u more account stamp(s) in the last %us could not be checked with Keycloak; those users stay unbound in X3 until they log in again or are stamped again.",
-               stamp_unanswered_quiet, STAMP_SUMMARY_SECS);
-    stamp_unanswered_quiet = 0;
+    log_module(MAIN_LOG, LOG_WARNING, "In the last %us, %u more account stamp(s) could not be checked with Keycloak and %u more carried the account timestamp of a handle X3 no longer has; those users stay unbound in X3.",
+               STAMP_SUMMARY_SECS, stamp_quiet[STAMP_UNANSWERED], stamp_quiet[STAMP_OLD]);
+    stamp_quiet[STAMP_UNANSWERED] = stamp_quiet[STAMP_OLD] = 0;
     timeq_add(now + STAMP_SUMMARY_SECS, stamp_summary, NULL);
     stamp_summary_armed = 1;
 }
 
 static void
-stamp_unanswered_note(const struct stamp_pending *sp, struct userNode *user, enum x3kc_result res)
+stamp_unbound_note(enum stamp_unbound kind, const char *account, unsigned long timestamp,
+                   struct userNode *user, enum x3kc_result res)
 {
     if (stamp_summary_armed) {
-        stamp_unanswered_quiet++;
+        stamp_quiet[kind]++;
         return;
     }
-    log_module(MAIN_LOG, LOG_WARNING, "Keycloak could not be asked about the account stamp %s of %s (result %d): left unbound in X3 until the user logs in again or is stamped again; further such stamps are counted, one line per %us.",
-               sp->account, user->nick, (int)res, STAMP_SUMMARY_SECS);
+    if (kind == STAMP_UNANSWERED)
+        log_module(MAIN_LOG, LOG_WARNING, "Keycloak could not be asked about the account stamp %s of %s (result %d): left unbound in X3 until the user logs in again or is stamped again; further such stamps are counted, one line per %us.",
+                   account, user->nick, (int)res, STAMP_SUMMARY_SECS);
+    else
+        log_module(MAIN_LOG, LOG_WARNING, "%s using account %s but timestamp does not match: wire=%lu and X3 has no such handle (deleted since?); no handle created, left unbound; further such stamps are counted, one line per %us.",
+                   user->nick, account, timestamp, STAMP_SUMMARY_SECS);
     timeq_add(now + STAMP_SUMMARY_SECS, stamp_summary, NULL);
     stamp_summary_armed = 1;
 }
@@ -6870,14 +6877,16 @@ stamp_lookup_done(enum x3kc_result res, const char *kcid, const char *email, voi
     struct stamp_pending *sp = data;
     struct userNode *user = sp->user;
     struct handle_info *hi;
+    enum x3kc_stamp_step step;
     char stamp[MAXLEN];
 
     stamp_pending_unlink(sp);
     if (user && user->dead)
         user = NULL;
     hi = dict_find(nickserv_handle_dict, sp->account, NULL);
-    switch (x3kc_stamp_step(res, user != NULL, user && user->handle_info,
-                            sp->wire_id, kcid, hi != NULL)) {
+    step = x3kc_stamp_step(res, user != NULL, user && user->handle_info,
+                           sp->wire_id, sp->timestamp, kcid, hi != NULL);
+    switch (step) {
     case X3KC_STAMP_DROP:
         log_module(MAIN_LOG, LOG_DEBUG, "Account stamp %s: the user left, was stamped again or logged in before Keycloak answered (result %d); answer dropped.",
                    sp->account, (int)res);
@@ -6886,16 +6895,39 @@ stamp_lookup_done(enum x3kc_result res, const char *kcid, const char *email, voi
         log_module(MAIN_LOG, LOG_WARNING, "%s had unknown account stamp %s.", user->nick, sp->account);
         break;
     case X3KC_STAMP_RETRY_LATER:
-        stamp_unanswered_note(sp, user, res);
+        stamp_unbound_note(STAMP_UNANSWERED, sp->account, sp->timestamp, user, res);
+        break;
+    case X3KC_STAMP_OLD:
+        /* (stamp_lookup_begin() does not ask for these; kept for safety.) */
+        stamp_unbound_note(STAMP_OLD, sp->account, sp->timestamp, user, res);
         break;
     case X3KC_STAMP_ID_MISMATCH:
         log_module(MAIN_LOG, LOG_WARNING, "%s was stamped with account %s and Keycloak id %s, but Keycloak's user of that name has id %s; stamp ignored.",
                    user->nick, sp->account, sp->wire_id, kcid);
         break;
     case X3KC_STAMP_KNOWN:
+    case X3KC_STAMP_BIND_LOOKED_UP:
         /* A handle of that name appeared meanwhile (a login Keycloak
-         * confirmed made it): the stamp exactly as it came, the way of a
-         * stamp for a known handle -- whatever this look-up answered. */
+         * confirmed made it): the stamp exactly as it came goes the way
+         * of a stamp for a known handle -- handle_account(), with its
+         * account-timestamp check (the delete detector), its id decision
+         * for an announced id, its suspension check.  An id X3 looked up
+         * itself by name is never put into the stamp: it proves nothing
+         * about the session that was stamped.
+         *
+         * BIND_LOOKED_UP (no id announced, Keycloak gave one): a handle
+         * bound to another id is not touched (logged); with none stored,
+         * the looked-up id is stored only once handle_account() has bound
+         * the user to this very handle. */
+        if (step == X3KC_STAMP_BIND_LOOKED_UP) {
+            enum kcid_verdict verdict = handle_kcid_decide(hi, kcid);
+
+            if (verdict != KCID_PASS && verdict != KCID_ADOPT) {
+                log_module(MAIN_LOG, LOG_WARNING, "%s was stamped with account %s (no Keycloak id given); Keycloak's user of that name, looked up by X3, has id %s, which handle %s is not bound to (it has %s); not bound.",
+                           user->nick, sp->account, kcid, hi->handle, hi->kc_id ? hi->kc_id : "none, and that id was replaced");
+                break;
+            }
+        }
         if (sp->wire_id[0])
             snprintf(stamp, sizeof(stamp), "%s:%lu:%s", sp->account, sp->timestamp, sp->wire_id);
         else if (sp->timestamp)
@@ -6903,45 +6935,11 @@ stamp_lookup_done(enum x3kc_result res, const char *kcid, const char *email, voi
         else
             safestrncpy(stamp, sp->account, sizeof(stamp));
         handle_account(user, stamp);
-        break;
-    case X3KC_STAMP_BIND_LOOKED_UP:
-        /* A handle appeared meanwhile and the stamp announced no id: the
-         * id Keycloak has under that name is compared with the handle's.
-         * Binding is handle_account()'s, so its checks -- the account
-         * timestamp (the delete detector), suspension -- apply as to any
-         * stamp:
-         *   - the handle's own id: the stamp with that id, which
-         *     handle_account() passes exactly as it passes an announced id
-         *     equal to the stored one;
-         *   - no id stored yet: the stamp as it came (no id), and the
-         *     looked-up id is stored only if that bound the user to this
-         *     handle -- a timestamp that is not the handle's refuses it,
-         *     and nothing is adopted;
-         *   - anything else is ignored: an id X3 looked up itself never
-         *     resets a handle, and it is no announcement to report to
-         *     opers. */
-        switch (handle_kcid_decide(hi, kcid)) {
-        case KCID_PASS:
-            snprintf(stamp, sizeof(stamp), "%s:%lu:%s", sp->account, sp->timestamp, kcid);
-            handle_account(user, stamp);
-            break;
-        case KCID_ADOPT:
-            if (sp->timestamp)
-                snprintf(stamp, sizeof(stamp), "%s:%lu", sp->account, sp->timestamp);
-            else
-                safestrncpy(stamp, sp->account, sizeof(stamp));
-            handle_account(user, stamp);
-            /* Looked up again: handle_account() may have done anything. */
-            if (!user->dead && user->handle_info
-                && user->handle_info == dict_find(nickserv_handle_dict, sp->account, NULL)
-                && !user->handle_info->kc_id)
-                user->handle_info->kc_id = strdup(kcid);
-            break;
-        default:
-            log_module(MAIN_LOG, LOG_WARNING, "%s was stamped with account %s (no Keycloak id given); Keycloak's user of that name, looked up by X3, has id %s, which handle %s is not bound to (it has %s); not bound.",
-                       user->nick, sp->account, kcid, hi->handle, hi->kc_id ? hi->kc_id : "none, and that id was replaced");
-            break;
-        }
+        /* Looked up again: handle_account() may have done anything. */
+        if (step == X3KC_STAMP_BIND_LOOKED_UP && !user->dead && user->handle_info
+            && user->handle_info == dict_find(nickserv_handle_dict, sp->account, NULL)
+            && !user->handle_info->kc_id)
+            user->handle_info->kc_id = strdup(kcid);
         break;
     case X3KC_STAMP_CREATE:
         if ((hi = nickserv_kc_autocreate(sp->account, kcid, email, user, NULL, user->nick, NULL)))
@@ -6963,6 +6961,13 @@ stamp_lookup_begin(struct userNode *user, const char *account, unsigned long tim
     if (!is_valid_handle(account) || strchr(account, '<') || strchr(account, '>')) {
         log_module(NS_LOG, LOG_WARNING, "%s: account stamp %s is a name X3 does not allow for an account; no handle created.",
                    user->nick, account);
+        return;
+    }
+    /* X3's own stamp (no id, a non-zero timestamp) for a handle X3 no
+     * longer has: the account timestamp says the handle it named is gone;
+     * nothing Keycloak could answer makes a new one the same account. */
+    if (!x3kc_stamp_may_create(wire_id, timestamp)) {
+        stamp_unbound_note(STAMP_OLD, account, timestamp, user, X3KC_NOT_FOUND);
         return;
     }
     sp = calloc(1, sizeof(*sp));
@@ -7865,7 +7870,7 @@ nickserv_db_cleanup(UNUSED_ARG(void* extra))
     }
     timeq_del(0, stamp_summary, NULL, TIMEQ_IGNORE_WHEN);
     stamp_summary_armed = 0;
-    stamp_unanswered_quiet = 0;
+    stamp_quiet[STAMP_UNANSWERED] = stamp_quiet[STAMP_OLD] = 0;
 #endif
 #endif
     unreg_del_user_func(nickserv_remove_user, NULL);

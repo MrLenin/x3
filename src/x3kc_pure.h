@@ -121,18 +121,31 @@ enum x3kc_stamp_step {
                                  * user if that id is the handle's (or the handle has none:
                                  * adopted), else ignores the stamp -- a looked-up id never
                                  * resets a handle */
+    X3KC_STAMP_OLD,             /* no id announced, a non-zero account timestamp, and still
+                                 * no handle: X3's own stamp for a handle it no longer has
+                                 * (deleted, perhaps registered again since); never created
+                                 * from: the user stays unbound */
     X3KC_STAMP_CREATE           /* confirmed and still no handle: create it, bind the user */
 };
+
+/* Whether a stamp for a name X3 has no handle for may create one, by its
+ * form alone: it announced a Keycloak id, or it carries no account
+ * timestamp (0; the fork's own Keycloak logins stamp 0).  A non-zero
+ * timestamp without an id is X3's own stamp (name:registered): the handle
+ * it named is gone, and the account timestamp exists to refuse exactly
+ * that stamp -- a handle made now would be a different account. */
+int x3kc_stamp_may_create(const char *announced_id, unsigned long timestamp);
 
 /* The step for look-up answer res (found_id: the id it carries, if any),
  * given whether the stamped user is still connected (user_present) and
  * already logged in to X3 (user_authed), the id the stamp announced
- * (announced_id; NULL or "" for none) and whether X3 has a handle of the
- * name now (handle_exists).  Only X3KC_OK with a non-empty id confirms the
+ * (announced_id; NULL or "" for none), the stamp's account timestamp (0
+ * for none) and whether X3 has a handle of the name now (handle_exists).
+ * A stamp x3kc_stamp_may_create() refuses is never CREATE.  Only X3KC_OK with a non-empty id confirms the
  * account; an announced id that differs from a confirmed one is refused
  * before anything else is done with the confirmation. */
 enum x3kc_stamp_step x3kc_stamp_step(enum x3kc_result res, int user_present, int user_authed,
-                                     const char *announced_id, const char *found_id,
-                                     int handle_exists);
+                                     const char *announced_id, unsigned long timestamp,
+                                     const char *found_id, int handle_exists);
 
 #endif /* X3KC_PURE_H */
