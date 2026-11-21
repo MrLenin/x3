@@ -75,10 +75,12 @@ static char *group_cache_id;
  *   - requests in flight are counted (`counted`, `inflight`) for
  *     keycloak_max_pending, until kc's last callback for the record.
  * A queued look-up or delete is a record that has not reached kc yet
- * (`queued`): both wait in one first-come, first-served queue and start
- * within the same share of the slots.  A queued look-up's deadline runs
- * from the call (its caller is waiting); a queued delete has none until it
- * starts (nobody waits on it).
+ * (`queued`): each waits in its own first-come, first-served queue, and
+ * both start within the same share of the slots, look-ups first
+ * (x3kc_queue_next()).  A queued look-up's deadline runs from the call
+ * (its caller is waiting); a queued delete has none until it starts
+ * (nobody waits on it), so an expiry run's deletes may wait as long as it
+ * takes, but never in front of a look-up.
  * At exit every record is `dead`: kc's callbacks for it free it and answer
  * no one. */
 enum x3kc_kind { KIND_LOGIN, KIND_LOOKUP, KIND_DELETE, KIND_SET_OPER };
@@ -87,7 +89,7 @@ enum x3kc_step { STEP_NONE, STEP_GROUP_LOOKUP, STEP_GROUP_CHANGE, STEP_REPR_GET,
 
 struct x3kc_rec {
     struct x3kc_rec *prev, *next;       /* every record */
-    struct x3kc_rec *qprev, *qnext;     /* queued look-ups and deletes */
+    struct x3kc_rec *qprev, *qnext;     /* its queue (queue_of()) */
     enum x3kc_kind kind;
     union {
         x3kc_login_cb login;
@@ -114,8 +116,14 @@ struct x3kc_rec {
 };
 
 static struct x3kc_rec *rec_head;
-static struct x3kc_rec *queue_head, *queue_tail;
 static unsigned int inflight;
+
+/* Calls waiting for a slot.  All queue handling is in this file's
+ * "queues" functions below (queue_of() to pump()). */
+struct rec_queue {
+    struct x3kc_rec *head, *tail;
+};
+static struct rec_queue lookup_queue, delete_queue;
 
 static const char *
 kind_name(enum x3kc_kind kind)
@@ -214,34 +222,63 @@ rec_disarm(struct x3kc_rec *r)
     }
 }
 
+/* ---- queues ---- */
+
+static struct rec_queue *
+queue_of(const struct x3kc_rec *r)
+{
+    return r->kind == KIND_DELETE ? &delete_queue : &lookup_queue;
+}
+
 static void
 queue_append(struct x3kc_rec *r)
 {
+    struct rec_queue *q = queue_of(r);
+
     r->queued = 1;
     r->qnext = NULL;
-    r->qprev = queue_tail;
-    if (queue_tail)
-        queue_tail->qnext = r;
+    r->qprev = q->tail;
+    if (q->tail)
+        q->tail->qnext = r;
     else
-        queue_head = r;
-    queue_tail = r;
+        q->head = r;
+    q->tail = r;
 }
 
 static void
 queue_remove(struct x3kc_rec *r)
 {
+    struct rec_queue *q = queue_of(r);
+
     if (!r->queued)
         return;
     if (r->qprev)
         r->qprev->qnext = r->qnext;
     else
-        queue_head = r->qnext;
+        q->head = r->qnext;
     if (r->qnext)
         r->qnext->qprev = r->qprev;
     else
-        queue_tail = r->qprev;
+        q->tail = r->qprev;
     r->qprev = r->qnext = NULL;
     r->queued = 0;
+}
+
+/* Whether a new look-up (is_delete 0) or delete (1) that may queue must
+ * wait rather than start now. */
+static int
+queue_must_wait(int is_delete)
+{
+    return x3kc_queue_must_wait(is_delete, lookup_queue.head != NULL, delete_queue.head != NULL,
+                                queue_share_full());
+}
+
+/* The oldest waiting call of either queue (look-ups first), for draining
+ * at a restart or at exit; NULL when both are empty. */
+static struct x3kc_rec *
+queue_first(void)
+{
+    return lookup_queue.head ? lookup_queue.head : delete_queue.head;
 }
 
 /* Answers r's caller -- unless it was answered already or r is dead --
@@ -283,10 +320,10 @@ rec_answer(struct x3kc_rec *r, enum x3kc_result res, const char *kcid,
 static void lookup_start(struct x3kc_rec *r, const char *account);
 static void delete_start(struct x3kc_rec *r);
 
-/* Starts queued look-ups and deletes, in order, while their share of the
- * slots has room.  Not re-entered: a call answered while it is being
- * started frees its slot and calls this again, and the loop below picks
- * that slot up. */
+/* Starts queued calls while their share of the slots has room: every
+ * queued look-up before any queued delete, each queue in order.  Not
+ * re-entered: a call answered while it is being started frees its slot
+ * and calls this again, and the loop below picks that slot up. */
 static void
 pump(void)
 {
@@ -296,16 +333,28 @@ pump(void)
     if (pumping)
         return;
     pumping = 1;
-    while (queue_head && kc_configured && !queue_share_full()) {
-        r = queue_head;
-        queue_remove(r);
-        if (r->kind == KIND_DELETE)
-            delete_start(r);
-        else
+    while (kc_configured) {
+        switch (x3kc_queue_next(lookup_queue.head != NULL, delete_queue.head != NULL,
+                                queue_share_full())) {
+        case X3KC_QUEUE_LOOKUP:
+            r = lookup_queue.head;
+            queue_remove(r);
             lookup_start(r, r->account);
+            continue;
+        case X3KC_QUEUE_DELETE:
+            r = delete_queue.head;
+            queue_remove(r);
+            delete_start(r);
+            continue;
+        case X3KC_QUEUE_NONE:
+            break;
+        }
+        break;
     }
     pumping = 0;
 }
+
+/* ---- end of queues ---- */
 
 /* r's last request is over (kc called back, or refused to start it):
  * answer the caller and free the slot. */
@@ -426,7 +475,7 @@ seam_abort_all(void)
     struct x3kc_rec *r, *next;
     unsigned int n = 0;
 
-    while ((r = queue_head) != NULL) {
+    while ((r = queue_first()) != NULL) {
         queue_remove(r);
         /* A queued delete was never sent: "not sent" (BUSY), not
          * "unconfirmed". */
@@ -578,10 +627,10 @@ x3kc_lookup(const char *account, int queue, x3kc_user_cb cb, void *data)
     r->cb.user = cb;
     if (rec_arm(r) != 0)
         return;
-    /* Behind any look-up already waiting, so the queue stays first come,
-     * first served; and only within the queued look-ups' share of the
-     * slots. */
-    if (queue && (queue_head || queue_share_full())) {
+    /* Behind any look-up already waiting, so its queue stays first come,
+     * first served (ahead of waiting deletes); and only within the queued
+     * calls' share of the slots. */
+    if (queue && queue_must_wait(0)) {
         if (!(r->account = strdup(account))) {
             rec_answer(r, X3KC_UNREACHABLE, NULL, NULL, NULL);
             return;
@@ -672,9 +721,10 @@ x3kc_delete(const char *kcid, x3kc_done_cb cb, void *data)
     }
     r->cb.done = cb;
     memcpy(r->uuid, uuid, sizeof(uuid));
-    /* Never BUSY: past the share of the slots it waits its turn (an
-     * expiry run can unregister thousands of handles at once). */
-    if (queue_head || queue_share_full()) {
+    /* Never BUSY: past the share of the slots it waits its turn, behind
+     * every waiting look-up and delete (an expiry run can unregister
+     * thousands of handles at once). */
+    if (queue_must_wait(1)) {
         queue_append(r);
         log_module(KC_LOG, LOG_DEBUG, "Keycloak delete of user %s queued (%u in flight).", r->uuid, inflight);
         return;
@@ -933,19 +983,17 @@ x3kc_exit(UNUSED_ARG(void *extra))
     {
         unsigned int deletes = 0;
 
-        for (r = queue_head; r; r = r->qnext)
-            if (r->kind == KIND_DELETE)
-                deletes++;
+        for (r = delete_queue.head; r; r = r->qnext)
+            deletes++;
         if (deletes) {
             log_module(KC_LOG, LOG_WARNING, "Exiting with %u Keycloak user delete(s) still waiting their turn; they are not sent, and those users still exist in Keycloak (ids follow at INFO).",
                        deletes);
-            for (r = queue_head; r; r = r->qnext)
-                if (r->kind == KIND_DELETE)
-                    log_module(KC_LOG, LOG_INFO, "Keycloak delete not sent at exit: user %s.", r->uuid);
+            for (r = delete_queue.head; r; r = r->qnext)
+                log_module(KC_LOG, LOG_INFO, "Keycloak delete not sent at exit: user %s.", r->uuid);
         }
     }
-    while (queue_head)
-        queue_remove(queue_head);
+    while ((r = queue_first()) != NULL)
+        queue_remove(r);
     if (quiet_summary_timer) {
         x3_kc_get_event_ops()->timer_cancel(quiet_summary_timer);
         quiet_summary_timer = NULL;

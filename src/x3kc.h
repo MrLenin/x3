@@ -89,13 +89,15 @@ void x3kc_init(void);
 void x3kc_login(const char *account, const char *password, x3kc_login_cb cb, void *data);
 
 /* Looks a Keycloak user up by name: X3KC_OK with its id and email, or
- * X3KC_NOT_FOUND. */
+ * X3KC_NOT_FOUND.  With `queue` set it waits behind the look-ups already
+ * waiting, never behind a queued delete. */
 void x3kc_lookup(const char *account, int queue, x3kc_user_cb cb, void *data);
 
 /* Deletes the Keycloak user with this id.  Never answered X3KC_BUSY for
  * want of a slot: past the share queued calls get it waits, behind any
- * look-up or delete already waiting, and its deadline runs from when its
- * request starts.  X3KC_BUSY means it was never sent (still queued when a
+ * delete already waiting, and every queued look-up -- even one queued
+ * after it -- starts first; its deadline runs from when its request
+ * starts.  X3KC_BUSY means it was never sent (still queued when a
  * rehash restarted kc); X3KC_UNREACHABLE that Keycloak did not confirm it
  * (it may still have been carried out); X3KC_REJECTED a refusal, or an id
  * that is no Keycloak id.  Deletes still queued at exit are logged, not
