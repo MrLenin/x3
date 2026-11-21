@@ -1572,8 +1572,12 @@ static CMD_FUNC(cmd_sasl)
         return 0;
 
     serv = GetServerH(origin);
-    if (!serv)
-      return 0;
+    if (!serv) {
+      /* Not a parse error: that would log the whole line, and a PLAIN
+       * payload is a password in base64. */
+      log_module(MAIN_LOG, LOG_WARNING, "SASL line from %s, which is not a server; ignored.", origin ? origin : "(nobody)");
+      return 1;
+    }
 
     call_sasl_input_func(serv, argv[2], argv[3], argv[4], (argc>5 ? argv[argc-1] : NULL));
 
@@ -1721,10 +1725,13 @@ static CMD_FUNC(cmd_nick)
  * may split before a Keycloak answer comes), and the ircd's cookie for the
  * connection. */
 struct loc_reply_to {
+    struct loc_reply_to *prev, *next;   /* listed until answered, for the exit */
     char server[COMBO_NUMERIC_LEN + 1];
     char *cookie;
     char *nick;                 /* AC C only: for the debug line it always wrote */
 };
+
+static struct loc_reply_to *loc_replies;
 
 static struct loc_reply_to *
 loc_reply_new(struct server *server, const char *cookie, const char *nick)
@@ -1734,7 +1741,25 @@ loc_reply_new(struct server *server, const char *cookie, const char *nick)
     safestrncpy(to->server, server->numeric, sizeof(to->server));
     to->cookie = strdup(cookie);
     to->nick = nick ? strdup(nick) : NULL;
+    to->next = loc_replies;
+    if (loc_replies)
+        loc_replies->prev = to;
+    loc_replies = to;
     return to;
+}
+
+static void
+loc_reply_free(struct loc_reply_to *to)
+{
+    if (to->next)
+        to->next->prev = to->prev;
+    if (to->prev)
+        to->prev->next = to->next;
+    else if (loc_replies == to)
+        loc_replies = to->next;
+    free(to->cookie);
+    free(to->nick);
+    free(to);
 }
 
 /* loc_auth_async()'s answer: AC A or AC D, exactly once per AC C/H/S.  The
@@ -1755,9 +1780,7 @@ loc_reply(struct handle_info *hi, void *data)
         /* Return a AC D */
         putsock("%s " P10_ACCOUNT " %s D %s", self->numeric, to->server, to->cookie);
     }
-    free(to->cookie);
-    free(to->nick);
-    free(to);
+    loc_reply_free(to);
 }
 
 static CMD_FUNC(cmd_account)
@@ -1765,8 +1788,14 @@ static CMD_FUNC(cmd_account)
     struct userNode *user;
     struct server *server;
 
-    if ((argc < 3) || !origin || !(server = GetServerH(origin)))
-        return 0; /* Origin must be server. */
+    if (argc < 3)
+        return 0;
+    if (!origin || !(server = GetServerH(origin))) {
+        /* Origin must be server.  Not a parse error: that would log the
+         * whole line, and a login-on-connect line carries a password. */
+        log_module(MAIN_LOG, LOG_WARNING, "ACCOUNT line from %s, which is not a server; ignored.", origin ? origin : "(nobody)");
+        return 1;
+    }
     
     /* This next line appears to tremple origin.. why? */
     user = GetUserN(argv[1]);
@@ -3200,6 +3229,10 @@ parse_cleanup(UNUSED_ARG(void *extra))
     for (nn=0; nn<dead_users.used; nn++)
         free_user(dead_users.list[nn]);
     userList_clean(&dead_users);
+    /* Login-on-connect answers still owed when the process exits: the
+     * Keycloak seam answers nothing then. */
+    while (loc_replies)
+        loc_reply_free(loc_replies);
 }
 
 static void

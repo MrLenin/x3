@@ -645,7 +645,8 @@ handle_kcid_decide(const struct handle_info *hi, const char *id)
 
 #ifdef WITH_PROTOCOL_P10
 static struct handle_info *nickserv_reset_handle(struct handle_info *hi, const char *wire_id,
-                                                 struct userNode *claimant, const char *claimant_name);
+                                                 struct userNode *claimant, const char *claimant_name,
+                                                 const char *claimant_userhost);
 #endif
 
 /* Logs a refused verdict and tells the opers, in handle_account()'s words.
@@ -2303,11 +2304,15 @@ static NICKSERV_FUNC(cmd_nickinfo)
 /* The hostmasks an account starts with under a new owner, as a REGISTER,
  * an OREGISTER or a login-created account gets them: *@* with
  * default_hostmask, otherwise the owner's own host when a user of theirs
- * is at hand.  With neither (default_hostmask off, no user), none: AUTH,
- * which takes any host while an account has no hostmask, then adds the
- * one it is used from, and LOC and SASL through X3 refuse until then. */
+ * is at hand -- or, for a login-on-connect or SASL login that has no user
+ * yet (Keycloak mode), the same mask made from the "ident@host:ip" the
+ * request carries (owner_userhost).  With none of these (default_hostmask
+ * off, no user, nothing usable), none: AUTH, which takes any host while an
+ * account has no hostmask, then adds the one it is used from, and LOC and
+ * SASL through X3 refuse until then. */
 static void
-nickserv_new_owner_masks(struct handle_info *hi, struct userNode *owner)
+nickserv_new_owner_masks(struct handle_info *hi, struct userNode *owner,
+                         const char *owner_userhost)
 {
     char *mask = NULL;
 
@@ -2315,6 +2320,16 @@ nickserv_new_owner_masks(struct handle_info *hi, struct userNode *owner)
         mask = strdup("*@*");
     else if (owner)
         mask = generate_hostmask(owner, GENMASK_OMITNICK|GENMASK_NO_HIDING|GENMASK_ANY_IDENT);
+#ifdef WITH_KEYCLOAK
+    else if (owner_userhost) {
+        char buf[300];
+
+        if (x3kc_loc_mask(owner_userhost, buf, sizeof(buf)))
+            mask = strdup(buf);
+    }
+#else
+    (void)owner_userhost;
+#endif
     if (mask)
         string_list_append(hi->masks, canonicalize_hostmask(mask));
 }
@@ -2346,7 +2361,7 @@ nickserv_drop_credentials(struct handle_info *hi, unsigned int *sslfps, unsigned
         string_list_delete(hi->sslfps, 0);
     while (hi->masks->used)
         string_list_delete(hi->masks, 0);
-    nickserv_new_owner_masks(hi, NULL);
+    nickserv_new_owner_masks(hi, NULL, NULL);
 
     if (hi->cookie) {
         timeq_del(hi->cookie->expires, nickserv_free_cookie, hi->cookie, 0);
@@ -2883,7 +2898,7 @@ loc_auth_kc_accepted(struct loc_pending *lp, const char *kcid, const char *email
         adopt = 1;
         break;
     case KCID_RESET:
-        hi = nickserv_reset_handle(hi, kcid, NULL, LOC_WHO);
+        hi = nickserv_reset_handle(hi, kcid, NULL, LOC_WHO, lp->userhost);
         break;
     default:
         handle_kcid_refused(LOC_WHO, 0, lp->handle, kcid, hi, verdict);
@@ -3209,7 +3224,7 @@ auth_finish(struct userNode *user, struct userNode *bot, const char *handle,
                 adopt = 1;
                 break;
             case KCID_RESET:
-                hi = nickserv_reset_handle(hi, kcid, user, NULL);
+                hi = nickserv_reset_handle(hi, kcid, user, NULL, NULL);
                 break;
             default:
                 handle_kcid_refused(user->nick, user->uplink->burst, handle, kcid, hi, verdict);
@@ -6668,10 +6683,12 @@ nickserv_replace_pinned_fakehost(struct userNode *user, const char *account)
  * caller.  Same in and out of a burst.  Returns the fresh handle.
  * claimant is NULL for a login that has no user yet (login-on-connect, SASL
  * through X3); claimant_name then names it in the log, and the fresh
- * handle's hostmask is the default one or none. */
+ * handle's hostmask is the default one or the one made from the request's
+ * claimant_userhost, as AUTH would have made it for a connected user. */
 static struct handle_info *
 nickserv_reset_handle(struct handle_info *hi, const char *wire_id,
-                      struct userNode *claimant, const char *claimant_name)
+                      struct userNode *claimant, const char *claimant_name,
+                      const char *claimant_userhost)
 {
     struct userNode *u;
     struct handle_info *fresh;
@@ -6729,7 +6746,7 @@ nickserv_reset_handle(struct handle_info *hi, const char *wire_id,
     if (nickserv_conf.sync_log)
         SyncLog("REGISTER %s * @ %s", name, claimant ? claimant->info : "*");
     fresh->masks = alloc_string_list(1);
-    nickserv_new_owner_masks(fresh, claimant);
+    nickserv_new_owner_masks(fresh, claimant, claimant_userhost);
     fresh->sslfps = alloc_string_list(1);
     fresh->ignores = alloc_string_list(1);
     fresh->users = NULL;
@@ -6798,7 +6815,7 @@ handle_account(struct userNode *user, const char *stamp)
         case KCID_ADOPT:          /* adopted below, once the login goes through */
             break;
         case KCID_RESET:
-            hi = nickserv_reset_handle(hi, wire_id, user, NULL);
+            hi = nickserv_reset_handle(hi, wire_id, user, NULL, NULL);
             /* The wire timestamp was the old record's, or was not X3's at
              * all; the fresh record's date is this instant and no login
              * has carried it yet.  Comparing the two would refuse the very
@@ -6987,6 +7004,17 @@ struct sasl_login {
 
 struct SASLSession *saslsessions = NULL;
 
+/* A SASL buffer may hold a password (a PLAIN payload, raw or base64):
+ * zeroed before it is freed. */
+static void
+sasl_wipe_free(char *buf, size_t len)
+{
+    if (!buf)
+        return;
+    memset(buf, 0, len);
+    free(buf);
+}
+
 static void
 sasl_login_free(struct sasl_login *sl)
 {
@@ -7001,8 +7029,7 @@ sasl_delete_session(struct SASLSession *session)
     if (!session)
         return;
 
-    if (session->buf)
-        free(session->buf);
+    sasl_wipe_free(session->buf, session->buflen);
     session->buf = NULL;
 
     if (session->sslclifp)
@@ -7204,11 +7231,14 @@ sasl_plain_done(struct handle_info *hi, void *data)
 static int
 sasl_packet(struct SASLSession *session)
 {
-    log_module(NS_LOG, LOG_DEBUG, "SASL: Got packet containing: %s", session->buf);
+    /* Never the content: a PLAIN payload is the password in base64. */
+    log_module(NS_LOG, LOG_DEBUG, "SASL: Got a packet of %d bytes (mechanism %s)",
+               session->buflen, session->mech[0] ? session->mech : "not chosen yet");
 
     if (!session->mech[0])
     {
-        log_module(NS_LOG, LOG_DEBUG, "SASL: No mechanism stored yet, using %s", session->buf);
+        /* The first packet names the mechanism. */
+        log_module(NS_LOG, LOG_DEBUG, "SASL: No mechanism stored yet, using %.20s", session->buf);
         if (strcmp(session->buf, "PLAIN") && (strcmp(session->buf, "EXTERNAL") || !session->sslclifp)) {
             if (!session->sslclifp)
                 irc_sasl(session->source, session->uid, "M", "PLAIN");
@@ -7280,8 +7310,17 @@ sasl_packet(struct SASLSession *session)
 
         base64_decode_alloc(session->buf, session->buflen, &raw, &rawlen);
 
-        raw = (char *)realloc(raw, rawlen+1);
-        raw[rawlen] = '\0';
+        {
+            /* Terminated in a copy, not by realloc(), which could leave
+             * the password behind in the block it moved from. */
+            char *term = malloc(rawlen + 1);
+
+            if (rawlen)
+                memcpy(term, raw, rawlen);
+            term[rawlen] = '\0';
+            sasl_wipe_free(raw, rawlen);
+            raw = term;
+        }
 
         authzid = raw;
         r = raw;
@@ -7303,7 +7342,7 @@ sasl_packet(struct SASLSession *session)
             log_module(NS_LOG, LOG_DEBUG, "SASL: Incomplete credentials supplied");
             irc_sasl(session->source, session->uid, "D", "F");
             sasl_delete_session(session);
-            free(raw);
+            sasl_wipe_free(raw, rawlen);
             return 1;
         }
 
@@ -7316,8 +7355,7 @@ sasl_packet(struct SASLSession *session)
         session->login = sl;
         loc_auth_async(session->sslclifp, authcid, passwd, session->hostmask, sasl_plain_done, sl);
         /* The password is not kept: kc copied it into its request. */
-        memset(raw, 0, rawlen);
-        free(raw);
+        sasl_wipe_free(raw, rawlen);
         if (!sl->answered) {
             /* Waiting for Keycloak: the session lives, and the sweep
              * leaves it alone until the answer (sasl_plain_done()). */
@@ -7346,9 +7384,8 @@ sasl_end_packet(struct SASLSession *sess)
 {
     if (sasl_packet(sess))
         return; /* sess was freed */
+    sasl_wipe_free(sess->buf, sess->buflen);
     sess->buflen = 0;
-    if (sess->buf != NULL)
-      free(sess->buf);
     sess->buf = sess->p = NULL;
 }
 
@@ -7415,7 +7452,15 @@ handle_sasl_input(struct server* source ,const char *uid, const char *subcmd, co
             return;
         }
 
-        sess->buf = (char *)realloc(sess->buf, sess->buflen + len + 1);
+        {
+            /* Grown by copying, not realloc(), which could leave the
+             * payload so far in the block it moved from. */
+            char *grown = (char *)malloc(sess->buflen + len + 1);
+
+            memcpy(grown, sess->buf, sess->buflen);
+            sasl_wipe_free(sess->buf, sess->buflen);
+            sess->buf = grown;
+        }
         sess->p = sess->buf + sess->buflen;
         sess->buflen += len;
     }
@@ -7436,16 +7481,22 @@ nickserv_db_cleanup(UNUSED_ARG(void* extra))
 {
 #ifdef WITH_KEYCLOAK
     /* The seam's exit ran first and answers nothing now: what still
-     * waits for Keycloak is freed here.  (A pending login-on-connect's
-     * data is its caller's; it goes with the process.) */
+     * waits for Keycloak is freed here. */
     while (auth_pending_head) {
         struct auth_pending *ap = auth_pending_head;
         auth_pending_unlink(ap);
         auth_pending_free(ap);
     }
+    /* SASL sessions first: a pending one marks its login dead. */
+    while (saslsessions)
+        sasl_delete_session(saslsessions);
     while (loc_pending_head) {
         struct loc_pending *lp = loc_pending_head;
         loc_pending_unlink(lp);
+        /* A SASL login's data is ours; a login-on-connect's is
+         * proto-p10's, which frees it in its own cleanup. */
+        if (lp->cb == sasl_plain_done)
+            sasl_login_free(lp->data);
         loc_pending_free(lp);
     }
 #endif

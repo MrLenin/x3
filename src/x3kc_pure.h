@@ -62,9 +62,23 @@ int x3kc_failed_password(enum x3kc_result res);
  * queued look-ups always make progress.  0 for a cap of 0. */
 unsigned int x3kc_queue_slots(unsigned int max_pending);
 
+/* The hostmask a new owner gets from a login-on-connect or SASL request's
+ * "ident@host:ip" ("ident@[host]:ip" when the host has a ':'): the mask
+ * AUTH seeds for a connected user, generate_hostmask() with
+ * GENMASK_OMITNICK|GENMASK_NO_HIDING|GENMASK_ANY_IDENT -- "*@" and the host
+ * with its leading labels wildcarded (one or two labels kept as they are,
+ * three -> the last two, more -> the last three), or for a host that is an
+ * address the connection address's /16 (IPv4) or /48 (IPv6).  1 with the
+ * mask in out, 0 if userhost is not of that form or the mask does not fit.
+ * (X3's generate_hostmask() prints IPv6 words in network byte order; this
+ * prints them as written.) */
+int x3kc_loc_mask(const char *userhost, char *out, size_t outlen);
+
 /* Copies in to out without control characters (bytes below 0x20, and 0x7f),
- * at most X3KC_REASON_MAX bytes, never ending in a cut UTF-8 character.
- * Returns out, or NULL when in is NULL or nothing is left. */
+ * with every '$' doubled (X3 expands "$x" codes in replies; "$$" shows a
+ * '$'), at most X3KC_REASON_MAX bytes, never ending in a cut UTF-8
+ * character or half a "$$".  Returns out, or NULL when in is NULL or
+ * nothing is left.  The result is meant for a reply, not a log line. */
 const char *x3kc_clean_reason(const char *in, char out[X3KC_REASON_MAX + 1]);
 
 /* Copies in to out if it may be an email address: 1 to X3KC_EMAIL_MAX
