@@ -6907,17 +6907,35 @@ stamp_lookup_done(enum x3kc_result res, const char *kcid, const char *email, voi
     case X3KC_STAMP_BIND_LOOKED_UP:
         /* A handle appeared meanwhile and the stamp announced no id: the
          * id Keycloak has under that name is compared with the handle's.
-         * The handle's own id (or none yet: adopted) binds; anything else
-         * is ignored -- an id X3 looked up itself never resets a handle,
-         * and it is no announcement to report to opers. */
+         * Binding is handle_account()'s, so its checks -- the account
+         * timestamp (the delete detector), suspension -- apply as to any
+         * stamp:
+         *   - the handle's own id: the stamp with that id, which
+         *     handle_account() passes exactly as it passes an announced id
+         *     equal to the stored one;
+         *   - no id stored yet: the stamp as it came (no id), and the
+         *     looked-up id is stored only if that bound the user to this
+         *     handle -- a timestamp that is not the handle's refuses it,
+         *     and nothing is adopted;
+         *   - anything else is ignored: an id X3 looked up itself never
+         *     resets a handle, and it is no announcement to report to
+         *     opers. */
         switch (handle_kcid_decide(hi, kcid)) {
         case KCID_PASS:
+            snprintf(stamp, sizeof(stamp), "%s:%lu:%s", sp->account, sp->timestamp, kcid);
+            handle_account(user, stamp);
+            break;
         case KCID_ADOPT:
-            if (HANDLE_FLAGGED(hi, SUSPENDED))
-                break;          /* as handle_account() does */
-            if (!hi->kc_id)
-                hi->kc_id = strdup(kcid);
-            set_user_handle_info(user, hi, 0);
+            if (sp->timestamp)
+                snprintf(stamp, sizeof(stamp), "%s:%lu", sp->account, sp->timestamp);
+            else
+                safestrncpy(stamp, sp->account, sizeof(stamp));
+            handle_account(user, stamp);
+            /* Looked up again: handle_account() may have done anything. */
+            if (!user->dead && user->handle_info
+                && user->handle_info == dict_find(nickserv_handle_dict, sp->account, NULL)
+                && !user->handle_info->kc_id)
+                user->handle_info->kc_id = strdup(kcid);
             break;
         default:
             log_module(MAIN_LOG, LOG_WARNING, "%s was stamped with account %s (no Keycloak id given); Keycloak's user of that name, looked up by X3, has id %s, which handle %s is not bound to (it has %s); not bound.",
