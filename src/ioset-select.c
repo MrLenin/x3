@@ -123,8 +123,10 @@ ioset_select_loop(struct timeval *timeout)
         if (!(fd = fds[nn]))
             continue;
         max_fd = nn;
-        FD_SET(nn, &read_fds);
-        FD_SET(nn, &except_fds);
+        if (!fd->no_reads) {
+            FD_SET(nn, &read_fds);
+            FD_SET(nn, &except_fds);
+        }
         if (fd_wants_writes(fd))
             FD_SET(nn, &write_fds);
     }

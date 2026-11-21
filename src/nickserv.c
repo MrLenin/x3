@@ -30,6 +30,9 @@
 #include "mail.h"
 #include "timeq.h"
 #include "x3ldap.h"
+#ifdef WITH_KEYCLOAK
+#include "x3kc.h"
+#endif
 
 #include <tre/regex.h>
 
@@ -148,6 +151,25 @@
 #define KEY_LDAP_FIELD_GROUP_MEMBER "ldap_field_group_member"
 #define KEY_LDAP_TIMEOUT "ldap_timeout"
 #define KEY_LDAP_FILTER "ldap_filter"
+#endif
+
+#define KEY_KEYCLOAK_ENABLE "keycloak_enable"
+
+#ifdef WITH_KEYCLOAK
+#define KEY_KEYCLOAK_URL "keycloak_url"
+#define KEY_KEYCLOAK_REALM "keycloak_realm"
+#define KEY_KEYCLOAK_CLIENT_ID "keycloak_client_id"
+#define KEY_KEYCLOAK_CLIENT_SECRET "keycloak_client_secret"
+#define KEY_KEYCLOAK_AUTOCREATE "keycloak_autocreate"
+#define KEY_KEYCLOAK_WRITEBACK "keycloak_writeback"
+#define KEY_KEYCLOAK_ACCOUNT_URL "keycloak_account_url"
+#define KEY_KEYCLOAK_REGISTER_URL "keycloak_register_url"
+#define KEY_KEYCLOAK_OPER_GROUP "keycloak_oper_group"
+#define KEY_KEYCLOAK_OPER_GROUP_LEVEL "keycloak_oper_group_level"
+#define KEY_KEYCLOAK_FIELD_OSLEVEL "keycloak_field_oslevel"
+#define KEY_KEYCLOAK_TIMEOUT "keycloak_timeout"
+#define KEY_KEYCLOAK_MAX_PENDING "keycloak_max_pending"
+#define KEY_SASL_ANNOUNCE "sasl_announce"
 #endif
 
 #define NICKSERV_VALID_CHARS	"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
@@ -5870,6 +5892,93 @@ nickserv_conf_read(void)
 
 #endif
 
+    /* Keycloak.  Every refusal below exits, at start-up and on a rehash
+     * alike, as the "LDAP not compiled in" case above does. */
+    str = database_get_data(conf_node, KEY_KEYCLOAK_ENABLE, RECDB_QSTRING);
+    nickserv_conf.keycloak_enable = str ? strtoul(str, NULL, 0) : 0;
+
+#ifndef WITH_KEYCLOAK
+    if (nickserv_conf.keycloak_enable) {
+        log_module(MAIN_LOG, LOG_ERROR, "keycloak_enable is on in config, but Keycloak support is not compiled in (configure --with-keycloak)!");
+        exit(2);
+    }
+#else
+    if (nickserv_conf.keycloak_enable && nickserv_conf.ldap_enable) {
+        log_module(MAIN_LOG, LOG_ERROR, "keycloak_enable and ldap_enable are both on in config; turn one of them off!");
+        exit(2);
+    }
+
+    str = database_get_data(conf_node, KEY_KEYCLOAK_URL, RECDB_QSTRING);
+    nickserv_conf.keycloak_url = str ? str : "";
+
+    str = database_get_data(conf_node, KEY_KEYCLOAK_REALM, RECDB_QSTRING);
+    nickserv_conf.keycloak_realm = str ? str : "";
+
+    str = database_get_data(conf_node, KEY_KEYCLOAK_CLIENT_ID, RECDB_QSTRING);
+    nickserv_conf.keycloak_client_id = str ? str : "";
+
+    str = database_get_data(conf_node, KEY_KEYCLOAK_CLIENT_SECRET, RECDB_QSTRING);
+    nickserv_conf.keycloak_client_secret = str ? str : "";
+
+    str = database_get_data(conf_node, KEY_KEYCLOAK_AUTOCREATE, RECDB_QSTRING);
+    nickserv_conf.keycloak_autocreate = str ? strtoul(str, NULL, 0) : 0;
+
+    str = database_get_data(conf_node, KEY_KEYCLOAK_WRITEBACK, RECDB_QSTRING);
+    nickserv_conf.keycloak_writeback = str ? strtoul(str, NULL, 0) : 0;
+
+    str = database_get_data(conf_node, KEY_KEYCLOAK_ACCOUNT_URL, RECDB_QSTRING);
+    nickserv_conf.keycloak_account_url = str ? str : "";
+
+    str = database_get_data(conf_node, KEY_KEYCLOAK_REGISTER_URL, RECDB_QSTRING);
+    nickserv_conf.keycloak_register_url = str ? str : "";
+
+    str = database_get_data(conf_node, KEY_KEYCLOAK_OPER_GROUP, RECDB_QSTRING);
+    nickserv_conf.keycloak_oper_group = str ? str : "";
+
+    str = database_get_data(conf_node, KEY_KEYCLOAK_OPER_GROUP_LEVEL, RECDB_QSTRING);
+    nickserv_conf.keycloak_oper_group_level = str ? strtoul(str, NULL, 0) : 99;
+
+    str = database_get_data(conf_node, KEY_KEYCLOAK_FIELD_OSLEVEL, RECDB_QSTRING);
+    nickserv_conf.keycloak_field_oslevel = str ? str : "";
+
+    str = database_get_data(conf_node, KEY_KEYCLOAK_TIMEOUT, RECDB_QSTRING);
+    nickserv_conf.keycloak_timeout = str ? strtoul(str, NULL, 0) : 2500;
+
+    str = database_get_data(conf_node, KEY_KEYCLOAK_MAX_PENDING, RECDB_QSTRING);
+    nickserv_conf.keycloak_max_pending = str ? strtoul(str, NULL, 0) : 64;
+
+    str = database_get_data(conf_node, KEY_SASL_ANNOUNCE, RECDB_QSTRING);
+    nickserv_conf.sasl_announce = str ? strtoul(str, NULL, 0) : 1;
+
+    if (nickserv_conf.keycloak_enable) {
+        /* { key, value }: each must be non-empty. */
+        const char *required[][2] = {
+            { KEY_KEYCLOAK_URL, nickserv_conf.keycloak_url },
+            { KEY_KEYCLOAK_REALM, nickserv_conf.keycloak_realm },
+            { KEY_KEYCLOAK_CLIENT_ID, nickserv_conf.keycloak_client_id },
+            { KEY_KEYCLOAK_CLIENT_SECRET, nickserv_conf.keycloak_client_secret },
+            { KEY_KEYCLOAK_ACCOUNT_URL, nickserv_conf.keycloak_account_url },
+        };
+        /* Room for every key name above, with separators. */
+        char missing[256];
+        unsigned int ii;
+
+        missing[0] = '\0';
+        for (ii = 0; ii < ArrayLength(required); ii++) {
+            if (*required[ii][1])
+                continue;
+            if (missing[0])
+                strcat(missing, ", ");
+            strcat(missing, required[ii][0]);
+        }
+        if (missing[0]) {
+            log_module(MAIN_LOG, LOG_ERROR, "keycloak_enable is on in config, but these keys are empty or missing: %s!", missing);
+            exit(2);
+        }
+    }
+
+    x3kc_configure();
+#endif
 }
 
 static void
@@ -6274,7 +6383,11 @@ handle_nick_change(struct userNode *user, const char *old_nick, UNUSED_ARG(void 
 void
 nickserv_remove_user(struct userNode *user, UNUSED_ARG(struct userNode *killer), UNUSED_ARG(const char *why), UNUSED_ARG(void *extra))
 {
-    dict_remove(nickserv_allow_auth_dict, user->nick);
+    /* NULL when a configuration refusal in init_nickserv()'s first
+     * nickserv_conf_read() exits: this is registered before the dict is
+     * made, and the exit functions remove every user. */
+    if (nickserv_allow_auth_dict)
+        dict_remove(nickserv_allow_auth_dict, user->nick);
     timeq_del(0, nickserv_reclaim_p, user, TIMEQ_IGNORE_WHEN);
     set_user_handle_info(user, NULL, 0);
 }
@@ -6868,6 +6981,9 @@ init_nickserv(const char *nick)
 
 #ifdef WITH_LDAP
     ldap_do_init(nickserv_conf);
+#endif
+#ifdef WITH_KEYCLOAK
+    x3kc_configure();
 #endif
 
     message_register_table(msgtab);
