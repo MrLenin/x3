@@ -70,6 +70,16 @@ test_seam(void)
     assert(x3kc_map_write(KC_UNAVAILABLE) == X3KC_UNREACHABLE);
     assert(x3kc_map_write(12345) == X3KC_UNREACHABLE);
 
+    /* Slots queued look-ups may fill: the cap less a reserve of
+     * max(1, cap / 4) for calls that do not queue, but at least one. */
+    assert(x3kc_queue_slots(1) == 1);
+    assert(x3kc_queue_slots(2) == 1);
+    assert(x3kc_queue_slots(3) == 2);
+    assert(x3kc_queue_slots(4) == 3);
+    assert(x3kc_queue_slots(8) == 6);
+    assert(x3kc_queue_slots(64) == 48);
+    assert(x3kc_queue_slots(65) == 49);
+
     /* reason: control characters out, at most 200 bytes, never a cut
      * UTF-8 character; nothing left is NULL. */
     assert(x3kc_clean_reason(NULL, r) == NULL);

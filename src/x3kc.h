@@ -16,12 +16,16 @@
  * along with srvx; if not, write to the Free Software Foundation,
  * Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA.
  *
- * Built only with WITH_KEYCLOAK (configure adds it to MODULE_OBJS).  There
- * are no stubs: every caller sits under #ifdef WITH_KEYCLOAK, as the
- * keycloak_* settings it tests do (nickserv.h), and a build without
+ * x3kc.c is built only with WITH_KEYCLOAK (configure adds it to
+ * MODULE_OBJS).  This header may be included in every build: the result
+ * enum and the callback types are always declared, so code shared with
+ * LDAP mode can use them; the functions are declared only with
+ * WITH_KEYCLOAK, so a call to one in a build without Keycloak fails to
+ * compile rather than to link.  There are no stubs: a build without
  * Keycloak refuses keycloak_enable at load, so only the LDAP and local
- * paths exist there.  This header includes no X3 header, so x3kc-test can
- * use it.
+ * paths run there, and code that calls the seam sits under
+ * #ifdef WITH_KEYCLOAK.  Include it after config.h (common.h brings it).
+ * It includes no X3 header, so x3kc-test can use it.
  */
 
 #ifndef X3KC_H
@@ -43,7 +47,9 @@ enum x3kc_result {
  *     has one deadline for the whole call.
  *   - Over keycloak_max_pending requests in flight a call is answered
  *     X3KC_BUSY at once, except x3kc_lookup() with `queue` set, which waits
- *     its turn (still within its deadline).
+ *     its turn (still within its deadline).  Queued look-ups fill at most
+ *     x3kc_queue_slots() of the slots, so the calls that do not queue
+ *     (logins above all) keep a reserve while look-ups wait.
  *   - With Keycloak off, or kc not running, a call is answered
  *     X3KC_UNREACHABLE at once.  So is every call in flight when a rehash
  *     restarts kc or turns Keycloak off.
@@ -57,6 +63,8 @@ typedef void (*x3kc_login_cb)(enum x3kc_result res, const char *kcid, const char
                               const char *reason, void *data);
 typedef void (*x3kc_user_cb)(enum x3kc_result res, const char *kcid, const char *email, void *data);
 typedef void (*x3kc_done_cb)(enum x3kc_result res, void *data);
+
+#ifdef WITH_KEYCLOAK
 
 /* Brings the Keycloak client in line with the nickserv block's keycloak_*
  * settings, which nickserv_conf_read() has just read and checked.  Called
@@ -91,5 +99,7 @@ void x3kc_set_oper(const char *kcid, int in_group, unsigned int level, x3kc_done
 
 /* The password grant's kc result as a seam result.  Pure; unit-tested. */
 enum x3kc_result x3kc_map_grant(int kc_result);
+
+#endif /* WITH_KEYCLOAK */
 
 #endif /* X3KC_H */

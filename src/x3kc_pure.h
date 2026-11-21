@@ -43,6 +43,12 @@
  * X3KC_UNREACHABLE. */
 enum x3kc_result x3kc_map_write(int kc_result);
 
+/* How many requests in flight queued look-ups may fill, for a cap of
+ * max_pending: the cap less a reserve of max(1, max_pending / 4) kept for
+ * calls that do not queue (logins above all), but at least 1, so that
+ * queued look-ups always make progress.  0 for a cap of 0. */
+unsigned int x3kc_queue_slots(unsigned int max_pending);
+
 /* Copies in to out without control characters (bytes below 0x20, and 0x7f),
  * at most X3KC_REASON_MAX bytes, never ending in a cut UTF-8 character.
  * Returns out, or NULL when in is NULL or nothing is left. */

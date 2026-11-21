@@ -366,7 +366,8 @@
         //"keycloak_timeout" "2500";
         //// Requests in flight before new ones are refused as busy (a
         //// look-up for a login a server announces waits its turn instead,
-        //// within keycloak_timeout).
+        //// within keycloak_timeout, and such look-ups leave a quarter of
+        //// the slots free for logins).  At least 1.
         //"keycloak_max_pending" "64";
         //// Announce X3's SASL mechanism list to the network (the
         //// "SASL * * M" line), once linked and when servers link.

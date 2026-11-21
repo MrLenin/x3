@@ -64,6 +64,18 @@ x3kc_map_write(int kc_result)
     }
 }
 
+unsigned int
+x3kc_queue_slots(unsigned int max_pending)
+{
+    unsigned int reserve = max_pending / 4;
+
+    if (max_pending == 0)
+        return 0;
+    if (reserve < 1)
+        reserve = 1;
+    return max_pending > reserve + 1 ? max_pending - reserve : 1;
+}
+
 static int
 is_control(unsigned char c)
 {

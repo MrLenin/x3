@@ -132,10 +132,20 @@ deadline_ms(void)
     return nickserv_conf.keycloak_timeout ? nickserv_conf.keycloak_timeout : 10000;
 }
 
+/* Every call that does not queue checks the full cap. */
 static int
 seam_full(void)
 {
     return inflight >= nickserv_conf.keycloak_max_pending;
+}
+
+/* Queued look-ups start only while they leave a reserve of slots for the
+ * calls that do not queue (x3kc_queue_slots()), so a burst of look-ups
+ * never crowds logins out. */
+static int
+queue_share_full(void)
+{
+    return inflight >= x3kc_queue_slots(nickserv_conf.keycloak_max_pending);
 }
 
 static struct x3kc_rec *
@@ -268,7 +278,8 @@ rec_answer(struct x3kc_rec *r, enum x3kc_result res, const char *kcid,
 
 static void lookup_start(struct x3kc_rec *r, const char *account);
 
-/* Starts queued look-ups while there are free slots.  Not re-entered: a
+/* Starts queued look-ups while their share of the slots has room.  Not
+ * re-entered: a
  * look-up answered while it is being started frees its slot and calls
  * this again, and the loop below picks that slot up. */
 static void
@@ -280,7 +291,7 @@ pump(void)
     if (pumping)
         return;
     pumping = 1;
-    while (queue_head && kc_configured && !seam_full()) {
+    while (queue_head && kc_configured && !queue_share_full()) {
         r = queue_head;
         queue_remove(r);
         lookup_start(r, r->account);
@@ -313,6 +324,40 @@ rec_returned(struct x3kc_rec *r)
     return 0;
 }
 
+/* Calls answered at their deadline are logged quietly: the first of a
+ * burst on its own line, then at most one line per DEADLINE_SUMMARY_SECS
+ * with the count since the last line.  deadline_summary_timer is armed
+ * while a burst is going on (it is the adapter's, so it exists only while
+ * kc runs; x3kc_exit() cancels it). */
+#define DEADLINE_SUMMARY_SECS 10
+static void *deadline_summary_timer;
+static unsigned int deadline_quiet;
+
+static void
+deadline_summary(UNUSED_ARG(void *arg))
+{
+    deadline_summary_timer = NULL;      /* spent */
+    if (!deadline_quiet)
+        return;                         /* the burst is over */
+    log_module(KC_LOG, LOG_WARNING, "%u Keycloak call(s) answered UNREACHABLE at their deadline (%lu ms) in the last %us.",
+               deadline_quiet, deadline_ms(), DEADLINE_SUMMARY_SECS);
+    deadline_quiet = 0;
+    deadline_summary_timer = x3_kc_get_event_ops()->timer_add(DEADLINE_SUMMARY_SECS * 1000UL, deadline_summary, NULL);
+}
+
+static void
+deadline_note(struct x3kc_rec *r)
+{
+    if (deadline_summary_timer) {
+        deadline_quiet++;
+        return;
+    }
+    log_module(KC_LOG, LOG_WARNING, "Keycloak did not answer a %s within %lu ms%s; further calls answered at their deadline are counted, one line per %us.",
+               kind_name(r->kind), deadline_ms(), r->queued ? " (it was still waiting for a free slot)" : "",
+               DEADLINE_SUMMARY_SECS);
+    deadline_summary_timer = x3_kc_get_event_ops()->timer_add(DEADLINE_SUMMARY_SECS * 1000UL, deadline_summary, NULL);
+}
+
 /* The deadline: keycloak_timeout ms after the call. */
 static void
 rec_deadline(void *arg)
@@ -320,8 +365,7 @@ rec_deadline(void *arg)
     struct x3kc_rec *r = arg;
 
     r->timer = NULL;            /* spent: never cancel it */
-    log_module(KC_LOG, LOG_WARNING, "Keycloak did not answer a %s within %lu ms%s.",
-               kind_name(r->kind), deadline_ms(), r->queued ? " (it was still waiting for a free slot)" : "");
+    deadline_note(r);
     queue_remove(r);
     rec_answer(r, X3KC_UNREACHABLE, NULL, NULL, NULL);
 }
@@ -499,8 +543,9 @@ x3kc_lookup(const char *account, int queue, x3kc_user_cb cb, void *data)
     if (rec_arm(r) != 0)
         return;
     /* Behind any look-up already waiting, so the queue stays first come,
-     * first served. */
-    if (queue && (queue_head || seam_full())) {
+     * first served; and only within the queued look-ups' share of the
+     * slots. */
+    if (queue && (queue_head || queue_share_full())) {
         if (!(r->account = strdup(account))) {
             rec_answer(r, X3KC_UNREACHABLE, NULL, NULL, NULL);
             return;
@@ -642,12 +687,24 @@ oper_group_cb(int result, const struct kc_group *group, void *data)
 
     if (!rec_returned(r))
         return;
-    /* Any answer but a group with a usable id is "group missing". */
-    if (result != KC_SUCCESS || !group || !x3kc_safe_id(group->id)) {
-        log_module(KC_LOG, LOG_ERROR, "Keycloak group %s (keycloak_oper_group) could not be resolved (kc result %d%s); OpServ level changes are refused until it can.",
-                   r->group_path, result,
-                   result == KC_SUCCESS ? ", an id that is unusable in a URL" : "");
+    /* The group is missing when Keycloak says so (404), or answers with
+     * no group or an id that is unusable in a URL.  Any other failure
+     * (no admin token, no answer, an error status) is an outage: the call
+     * is unreachable and nothing is cached, so the next call asks again. */
+    if (result == KC_NOT_FOUND || result == KC_INVALID_RESPONSE
+        || (result == KC_SUCCESS && (!group || !x3kc_safe_id(group->id)))) {
+        log_module(KC_LOG, LOG_ERROR, "Keycloak group %s (keycloak_oper_group) could not be resolved (%s); OpServ level changes are refused until it can.",
+                   r->group_path,
+                   result == KC_NOT_FOUND ? "no such group"
+                   : result == KC_INVALID_RESPONSE ? "Keycloak's answer names no group id"
+                   : "an id that is unusable in a URL");
         rec_done(r, X3KC_REJECTED, NULL, NULL, NULL);
+        return;
+    }
+    if (result != KC_SUCCESS) {
+        log_module(KC_LOG, LOG_WARNING, "Keycloak look-up of group %s (keycloak_oper_group) failed (kc result %d).",
+                   r->group_path, result);
+        rec_done(r, X3KC_UNREACHABLE, NULL, NULL, NULL);
         return;
     }
     if (!(r->group_id = strdup(group->id))) {
@@ -819,6 +876,11 @@ x3kc_exit(UNUSED_ARG(void *extra))
     }
     while (queue_head)
         queue_remove(queue_head);
+    if (deadline_summary_timer) {
+        x3_kc_get_event_ops()->timer_cancel(deadline_summary_timer);
+        deadline_summary_timer = NULL;
+    }
+    deadline_quiet = 0;
     if (was_configured)
         kc_keycloak_shutdown();
     if (kc_running) {

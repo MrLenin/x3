@@ -30,9 +30,7 @@
 #include "mail.h"
 #include "timeq.h"
 #include "x3ldap.h"
-#ifdef WITH_KEYCLOAK
 #include "x3kc.h"
-#endif
 
 #include <tre/regex.h>
 
@@ -5973,6 +5971,11 @@ nickserv_conf_read(void)
         }
         if (missing[0]) {
             log_module(MAIN_LOG, LOG_ERROR, "keycloak_enable is on in config, but these keys are empty or missing: %s!", missing);
+            exit(2);
+        }
+        /* 0 would answer every Keycloak call "busy". */
+        if (nickserv_conf.keycloak_max_pending == 0) {
+            log_module(MAIN_LOG, LOG_ERROR, "keycloak_enable is on in config, but keycloak_max_pending is 0; it must be at least 1!");
             exit(2);
         }
     }
