@@ -6967,6 +6967,11 @@ init_nickserv(const char *nick)
     }
     saxdb_register("NickServ", nickserv_saxdb_read, nickserv_saxdb_write);
     reg_exit_func(nickserv_db_cleanup, NULL);
+#ifdef WITH_KEYCLOAK
+    /* After nickserv_db_cleanup, so it runs before it (exit functions run
+     * in reverse order): the seam lets go of its callers' data first. */
+    x3kc_init();
+#endif
     if(nickserv_conf.handle_expire_frequency)
         timeq_add(now + nickserv_conf.handle_expire_frequency, expire_handles, NULL);
     if(nickserv_conf.nick_expire_frequency && nickserv_conf.expire_nicks)

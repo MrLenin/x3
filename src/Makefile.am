@@ -52,6 +52,7 @@ EXTRA_x3_SOURCES = \
 	x3_kc_nosync.c \
 	x3_kc_adapter.c x3_kc_adapter.h \
 	x3kc.c x3kc.h \
+	x3kc_pure.c x3kc_pure.h \
 	kc/kc.c kc/kc.h \
 	kc/kc_base64.c kc/kc_base64.h \
 	kc/kc_error_classify.c kc/kc_error_classify.h \
@@ -103,7 +104,7 @@ x3_SOURCES = \
 	version.c version.h
 
 checkdb_SOURCES = checkdb.c common.h compat.c compat.h dict-splay.c dict.h recdb.c recdb.h saxdb.c saxdb.h tools.c conf.h log.h modcmd.h saxdb.h timeq.h
-x3kc_test_SOURCES = x3kc-test.c kcid.c kcid.h
+x3kc_test_SOURCES = x3kc-test.c kcid.c kcid.h x3kc_pure.c x3kc_pure.h x3kc.h
 globtest_SOURCES = common.h compat.c compat.h dict-splay.c dict.h globtest.c tools.c
 slab_read_SOURCES = slab-read.c
 

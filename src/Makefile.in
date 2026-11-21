@@ -130,7 +130,8 @@ am_x3_OBJECTS = base64.$(OBJEXT) chanserv.$(OBJEXT) compat.$(OBJEXT) \
 	x3ldap.$(OBJEXT) version.$(OBJEXT)
 am__dirstamp = $(am__leading_dot)dirstamp
 x3_OBJECTS = $(am_x3_OBJECTS)
-am_x3kc_test_OBJECTS = x3kc-test.$(OBJEXT) kcid.$(OBJEXT)
+am_x3kc_test_OBJECTS = x3kc-test.$(OBJEXT) kcid.$(OBJEXT) \
+	x3kc_pure.$(OBJEXT)
 x3kc_test_OBJECTS = $(am_x3kc_test_OBJECTS)
 x3kc_test_LDADD = $(LDADD)
 AM_V_P = $(am__v_P_@AM_V@)
@@ -177,10 +178,11 @@ am__depfiles_remade = ./$(DEPDIR)/alloc-slab.Po \
 	./$(DEPDIR)/tools.Po ./$(DEPDIR)/version.Po \
 	./$(DEPDIR)/x3_kc_adapter.Po ./$(DEPDIR)/x3_kc_nosync.Po \
 	./$(DEPDIR)/x3kc-test.Po ./$(DEPDIR)/x3kc.Po \
-	./$(DEPDIR)/x3ldap.Po kc/$(DEPDIR)/kc.Po \
-	kc/$(DEPDIR)/kc_base64.Po kc/$(DEPDIR)/kc_error_classify.Po \
-	kc/$(DEPDIR)/kc_http.Po kc/$(DEPDIR)/kc_jwt.Po \
-	kc/$(DEPDIR)/kc_keycloak.Po kc/$(DEPDIR)/kc_url.Po
+	./$(DEPDIR)/x3kc_pure.Po ./$(DEPDIR)/x3ldap.Po \
+	kc/$(DEPDIR)/kc.Po kc/$(DEPDIR)/kc_base64.Po \
+	kc/$(DEPDIR)/kc_error_classify.Po kc/$(DEPDIR)/kc_http.Po \
+	kc/$(DEPDIR)/kc_jwt.Po kc/$(DEPDIR)/kc_keycloak.Po \
+	kc/$(DEPDIR)/kc_url.Po
 am__mv = mv -f
 COMPILE = $(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) \
 	$(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS)
@@ -386,6 +388,7 @@ EXTRA_x3_SOURCES = \
 	x3_kc_nosync.c \
 	x3_kc_adapter.c x3_kc_adapter.h \
 	x3kc.c x3kc.h \
+	x3kc_pure.c x3kc_pure.h \
 	kc/kc.c kc/kc.h \
 	kc/kc_base64.c kc/kc_base64.h \
 	kc/kc_error_classify.c kc/kc_error_classify.h \
@@ -437,7 +440,7 @@ x3_SOURCES = \
 	version.c version.h
 
 checkdb_SOURCES = checkdb.c common.h compat.c compat.h dict-splay.c dict.h recdb.c recdb.h saxdb.c saxdb.h tools.c conf.h log.h modcmd.h saxdb.h timeq.h
-x3kc_test_SOURCES = x3kc-test.c kcid.c kcid.h
+x3kc_test_SOURCES = x3kc-test.c kcid.c kcid.h x3kc_pure.c x3kc_pure.h x3kc.h
 globtest_SOURCES = common.h compat.c compat.h dict-splay.c dict.h globtest.c tools.c
 slab_read_SOURCES = slab-read.c
 
@@ -642,6 +645,7 @@ distclean-compile:
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/x3_kc_nosync.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/x3kc-test.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/x3kc.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/x3kc_pure.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/x3ldap.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@kc/$(DEPDIR)/kc.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@kc/$(DEPDIR)/kc_base64.Po@am__quote@ # am--include-marker
@@ -864,6 +868,7 @@ distclean: distclean-am
 	-rm -f ./$(DEPDIR)/x3_kc_nosync.Po
 	-rm -f ./$(DEPDIR)/x3kc-test.Po
 	-rm -f ./$(DEPDIR)/x3kc.Po
+	-rm -f ./$(DEPDIR)/x3kc_pure.Po
 	-rm -f ./$(DEPDIR)/x3ldap.Po
 	-rm -f kc/$(DEPDIR)/kc.Po
 	-rm -f kc/$(DEPDIR)/kc_base64.Po
@@ -975,6 +980,7 @@ maintainer-clean: maintainer-clean-am
 	-rm -f ./$(DEPDIR)/x3_kc_nosync.Po
 	-rm -f ./$(DEPDIR)/x3kc-test.Po
 	-rm -f ./$(DEPDIR)/x3kc.Po
+	-rm -f ./$(DEPDIR)/x3kc_pure.Po
 	-rm -f ./$(DEPDIR)/x3ldap.Po
 	-rm -f kc/$(DEPDIR)/kc.Po
 	-rm -f kc/$(DEPDIR)/kc_base64.Po
