@@ -30,7 +30,10 @@ Rules
   writing, it reads the new file back and checks that it equals the input
   plus exactly the reported kc_id entries; on any other difference it
   deletes the new file and exits 1.  It also exits 1 if the input changed
-  while it ran (X3 still running).
+  while it ran (X3 still running).  A failed write (a full disk, say), any
+  other failure while writing or checking, or Ctrl-C also deletes the new
+  file; if even that deletion fails, the message names the partial file
+  to delete by hand.  A file that was already there is never touched.
 
 Keycloak access
 ---------------
@@ -60,6 +63,13 @@ The accounts are read from the x3.db section x3.conf names for NickServ
 (dbs / NickServ / mondo_section, normally "NickServ").  If x3.conf gives
 NickServ a file of its own, pass that file as --db.
 
+Each account takes one Keycloak request, except names holding any of
+the characters [ ] \ ^ { } | ~.  IRC case folding makes [ and {, ] and },
+\ and |, ^ and ~ the same letter, but Keycloak's own search does not, so
+the script asks for every spelling: 2 requests for one such character, 4
+for two, and so on.  A name with more than 6 of them (over 64 requests)
+is not looked up; it is listed under errors.
+
 Exit status: 0 finished and nothing needs a look; 2 finished but some
 lists below are not empty; 1 a usage error, a file that does not parse
 (the message gives the line), a Keycloak setting missing or refused, or a
@@ -68,8 +78,8 @@ failed verification.
 The report
 ----------
 Each list names the accounts in it; the summary at the end gives the
-counts: handles total, bound now, already bound, mismatched, ambiguous,
-errors, no Keycloak user (split by whether Keycloak would accept the
+counts: handles total, bound now, already bound, mismatched, replaced id,
+ambiguous, errors, no Keycloak user (split by whether Keycloak would accept the
 name), outside the current name rule, and the rules that were used.
 --json writes the same report, with the bound accounts and their ids.
 
@@ -86,6 +96,14 @@ mismatched
     Left as it is.  Usually the Keycloak user was deleted and made again,
     or renamed; decide which user the account belongs to, by hand.
 
+replaced id
+    No kc_id, and the one Keycloak user of that name has an id listed in
+    the account's kc_id_prev.  This handle was detached from that Keycloak
+    user on purpose (an oper's REBIND * moves kc_id into kc_id_prev), and
+    X3 refuses a replaced id as the account's id, so the script does not
+    bind it.  Left as it is.  If the account should belong to that user
+    again, an oper must REBIND it once the new build runs.
+
 ambiguous
     More than one Keycloak user matches the name under IRC case folding
     (for example "foo[1]" and "foo{1}").  Left as it is; settle it by hand
@@ -94,7 +112,9 @@ ambiguous
 errors
     The lookup failed (Keycloak down, refused, a strange answer), the
     account's Keycloak user is already the kc_id of another account, the
-    account appears twice in the file, or its kc_id is not a plain string.
+    account appears twice in the file, its kc_id is not a plain string,
+    its kc_id_prev is neither a string nor a list of strings, or its name
+    has too many bracket characters to look up (see above).
     Left as it is.  After five failed lookups in a row the script stops
     asking and lists the remaining accounts here.  Fix the cause and run
     the script again (on the original copy, or on the new file: accounts

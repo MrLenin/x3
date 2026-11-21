@@ -12,7 +12,7 @@ that new file before it keeps it.  The input is never written.
         [--name-min 2 --name-max 30] [--out <new file>] [--json <report file>]
 
 Exit codes: 0 finished, nothing needs a look; 2 finished, but some entries
-need a look (errors, ambiguous, mismatched, no Keycloak user); 1 usage,
+need a look (errors, ambiguous, mismatched, replaced id, no Keycloak user); 1 usage,
 parse or verification failure.  See tools/README.bind-keycloak-ids.
 
 Python 3 standard library only.  Files are read and written as bytes (via
@@ -22,6 +22,7 @@ the script does not insert is written back as it was read.
 
 import argparse
 import base64
+import itertools
 import json
 import os
 import re
@@ -595,6 +596,11 @@ class Failure(NamedTuple):
     error: str
 
 
+class Replaced(NamedTuple):
+    handle: str
+    id: str
+
+
 @dataclass
 class Report:
     handles_total: int = 0
@@ -604,6 +610,7 @@ class Report:
     no_user: list = field(default_factory=list)
     ambiguous: list = field(default_factory=list)
     errors: list = field(default_factory=list)
+    replaced_id: list = field(default_factory=list)
     name_rule: Optional[tuple] = None
     outside_name_rule: list = field(default_factory=list)
     rules_source: str = 'default'
@@ -612,7 +619,7 @@ class Report:
     rules_text: str = ''
 
     def needs_a_look(self):
-        return bool(self.errors or self.ambiguous or self.mismatched or self.no_user)
+        return bool(self.errors or self.ambiguous or self.mismatched or self.no_user or self.replaced_id)
 
 
 class InputError(ValueError):
@@ -651,6 +658,21 @@ def _kc_entry(node):
     """(present, value): X3 reads the last "kc_id", and only as a string."""
     values = [v for k, v in node.entries if irc_fold(k) == 'kc_id']
     return (bool(values), values[-1] if values else None)
+
+
+def _replaced_ids(node):
+    """(present, ids): the ids this account's binding replaced ("kc_id_prev").
+    X3 reads the last such key, as a string list (newest first) or, as a
+    single-id X3 wrote it, one string; ids is None when it is neither."""
+    values = [v for k, v in node.entries if irc_fold(k) == 'kc_id_prev']
+    if not values:
+        return (False, [])
+    value = values[-1]
+    if isinstance(value, List):
+        return (True, list(value.items))
+    if isinstance(value, Str):
+        return (True, [value.value])
+    return (True, None)
 
 
 MAX_FAILURES_IN_A_ROW = 5
@@ -692,6 +714,10 @@ def bind(db, lookup, rule, rules, section='NickServ'):
         if present and not isinstance(stored, Str):
             report.errors.append(Failure(name, 'its "kc_id" is not a string'))
             continue
+        _, replaced = _replaced_ids(node)
+        if replaced is None:
+            report.errors.append(Failure(name, 'its "kc_id_prev" is neither a string nor a list of strings'))
+            continue
         if failures_in_a_row >= MAX_FAILURES_IN_A_ROW:
             report.errors.append(Failure(name, 'not looked up: Keycloak failed %d requests in a row'
                                          % MAX_FAILURES_IN_A_ROW))
@@ -699,6 +725,9 @@ def bind(db, lookup, rule, rules, section='NickServ'):
         try:
             users = lookup(name)
             failures_in_a_row = 0
+        except NotLookedUp as exc:      # refused before any request: not a Keycloak failure
+            report.errors.append(Failure(name, str(exc)))
+            continue
         except Exception as exc:        # any failure leaves the account as it is
             failures_in_a_row += 1
             report.errors.append(Failure(name, 'Keycloak lookup failed: %s' % exc))
@@ -724,6 +753,10 @@ def bind(db, lookup, rule, rules, section='NickServ'):
                                          None if rule is None else rule.test(name)))
         elif len(ids) > 1:
             report.ambiguous.append(Ambiguous(name, ids))
+        elif ids[0] in {_normal_id(r) for r in replaced}:
+            # REBIND * moved this id into kc_id_prev on purpose; X3 refuses it
+            # as the account's id ("a replaced id is never the current one").
+            report.replaced_id.append(Replaced(name, ids[0]))
         elif ids[0] in stored_by_id:
             report.errors.append(Failure(name, 'Keycloak user %s is already bound to account %s'
                                          % (ids[0], _shown(stored_by_id[ids[0]]))))
@@ -888,12 +921,44 @@ class KeycloakClient:
         return self._get('/users/profile')
 
     def lookup(self, name):
-        query = 'username=%s&exact=true&briefRepresentation=true' % urllib.parse.quote(
-            name.encode('latin-1'), safe='')
-        users = self._get('/users', query)
-        if not isinstance(users, list):
-            raise ValueError('the user search did not answer with a list')
-        return [{'id': u.get('id'), 'username': _from_text(u.get('username') or '')} for u in users]
+        """Every Keycloak user whose username equals name under irc_fold.
+        Keycloak's exact search ignores letter case but not IRC folding, so
+        each spelling of the bracket characters is asked for, and the
+        answers are merged by user id."""
+        found, without_id = {}, []
+        for spelling in fold_spellings(name):
+            query = 'username=%s&exact=true&briefRepresentation=true' % urllib.parse.quote(
+                spelling.encode('latin-1'), safe='')
+            users = self._get('/users', query)
+            if not isinstance(users, list):
+                raise ValueError('the user search did not answer with a list')
+            for u in users:
+                user = {'id': u.get('id'), 'username': _from_text(u.get('username') or '')}
+                if user['id'] is None:
+                    without_id.append(user)
+                else:
+                    found.setdefault(user['id'], user)
+        return list(found.values()) + without_id
+
+
+class NotLookedUp(Exception):
+    """A name the lookup refuses to ask Keycloak about; nothing was sent."""
+
+
+_FOLD_PAIRS = {'[': '[{', '{': '[{', ']': ']}', '}': ']}', '\\': '\\|', '|': '\\|', '^': '^~', '~': '^~'}
+MAX_FOLD_CHARACTERS = 6         # 2**6 = 64 requests for one name
+
+
+def fold_spellings(name):
+    """Every spelling of name that irc_fold makes equal to it, as far as
+    Keycloak cannot tell them apart itself: each of [ ] \\ ^ { } | ~ has two
+    spellings (letters need none: Keycloak ignores their case)."""
+    choices = [_FOLD_PAIRS.get(c, c) for c in name]
+    count = sum(1 for c in name if c in _FOLD_PAIRS)
+    if count > MAX_FOLD_CHARACTERS:
+        raise NotLookedUp('not looked up: the name has %d of the characters [ ] \\ ^ { } | ~, and more than %d '
+                          'would take over %d requests' % (count, MAX_FOLD_CHARACTERS, 2 ** MAX_FOLD_CHARACTERS))
+    return [''.join(p) for p in itertools.product(*choices)]
 
 
 def keycloak_lookup(url, realm, client_id, secret):
@@ -959,6 +1024,9 @@ def _report_text(report, db_path, settings, section):
 
     block('Mismatched: the stored kc_id is not the id of Keycloak\'s user of that name; left as it is',
           ['%s: stored %s, Keycloak %s' % (_shown(m.handle), m.stored, m.keycloak) for m in report.mismatched])
+    block('Replaced id: this handle was detached from that Keycloak user on purpose (REBIND *); '
+          'an oper must REBIND it; left as it is',
+          ['%s: %s (in its kc_id_prev)' % (_shown(r.handle), r.id) for r in report.replaced_id])
     block('Ambiguous: more than one Keycloak user of that name; left as it is',
           ['%s: %s' % (_shown(a.handle), ', '.join(a.ids)) for a in report.ambiguous])
     block('Errors: left as it is',
@@ -978,6 +1046,8 @@ def _report_text(report, db_path, settings, section):
               '  bound now: %d' % len(report.bound),
               '  already bound: %d' % report.already_bound,
               '  mismatched: %d' % len(report.mismatched),
+              '  replaced id: %d (detached from that Keycloak user on purpose; an oper must REBIND it)'
+              % len(report.replaced_id),
               '  ambiguous: %d' % len(report.ambiguous),
               '  errors: %d' % len(report.errors),
               '  no Keycloak user: %d (name not acceptable to Keycloak: %d / name acceptable: %d)'
@@ -999,6 +1069,7 @@ def _report_json(report):
         'no_user': [{'handle': show(n.handle), 'name_allowed': n.name_allowed, 'matches_rule': n.matches_rule}
                     for n in report.no_user],
         'ambiguous': [{'handle': show(a.handle), 'ids': a.ids} for a in report.ambiguous],
+        'replaced_id': [{'handle': show(r.handle), 'id': r.id} for r in report.replaced_id],
         'errors': [{'handle': show(e.handle), 'error': e.error} for e in report.errors],
         'name_rule': None if report.name_rule is None else
         {'source': report.name_rule[0], 'pattern': report.name_rule[1]},
@@ -1007,6 +1078,41 @@ def _report_json(report):
         'unchecked_validators': report.unchecked_validators,
         'username_rules': report.rules_text,
     }
+
+
+def _write_new_file(path, data, check):
+    """Create path (it must not exist yet), write data, fsync, then check().
+    On any failure, or an interrupt, the file this call created is removed
+    (a file that was already there is never touched).  Returns None, or a
+    one-line message; an interrupt is re-raised after the cleanup."""
+    created = False
+    stage = 'writing'
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        stage = 'verification'
+        check()
+        return None
+    except BaseException as exc:
+        cleanup = ''
+        if created:
+            try:
+                os.unlink(path)
+                cleanup = '; %s removed' % path
+            except OSError as unlink_error:
+                cleanup = ('; could not remove the partial file %s (%s): delete it by hand'
+                           % (path, unlink_error.strerror or unlink_error))
+        if not isinstance(exc, Exception):
+            if cleanup:
+                print('bind-keycloak-ids: interrupted%s' % cleanup, file=sys.stderr)
+            raise
+        if not created:
+            return '--out: %s' % exc
+        return '--out: %s failed: %s%s' % (stage, exc, cleanup)
 
 
 def _fail(message):
@@ -1091,25 +1197,19 @@ def main(argv=None, connect=None):
 
     if args.out is not None:
         out_text = write_bound(db_text, db, report.bound, section)
-        try:
-            with open(args.out, 'xb') as f:
-                f.write(out_text.encode('latin-1'))
-                f.flush()
-                os.fsync(f.fileno())
-        except OSError as exc:
-            return _fail('--out: %s' % exc)
-        try:
+
+        def check():
             verify_output(db, _read(args.out).decode('latin-1'), report.bound, section)
             if _read(args.db) != db_bytes:
                 raise VerifyError('%s changed while this ran: is X3 still running? Stop it and work on a copy'
                                   % args.db)
-            try:
-                os.chmod(args.out, os.stat(args.db).st_mode & 0o777)
-            except OSError:
-                pass
-        except (VerifyError, OSError) as exc:
-            os.unlink(args.out)
-            return _fail('verification failed, %s removed: %s' % (args.out, exc))
+        problem = _write_new_file(args.out, out_text.encode('latin-1'), check)
+        if problem:
+            return _fail(problem)
+        try:
+            os.chmod(args.out, os.stat(args.db).st_mode & 0o777)
+        except OSError:
+            pass
         print('\nwrote %s: %d kc_id entries added, verified' % (args.out, len(report.bound)))
 
     return 2 if report.needs_a_look() else 0

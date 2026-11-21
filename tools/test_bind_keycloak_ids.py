@@ -5,6 +5,7 @@ Needs only Python 3; no Keycloak (the lookups are faked).
 """
 
 import contextlib
+import errno
 import importlib.util
 import io
 import os
@@ -14,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, 'bind-keycloak-ids.py')
@@ -353,6 +356,104 @@ class BindTest(unittest.TestCase):
         self.assertFalse(bki.keycloak_allows('a[b', rules))
 
 
+class ReplacedIdTest(unittest.TestCase):
+    """REBIND * moves kc_id into kc_id_prev on purpose; X3 refuses such an id."""
+
+    def bind_text(self, text, users):
+        return bki.bind(bki.parse(text), fake_lookup(users), None, default_rules())
+
+    def test_replaced_id_string_form_is_not_bound(self):
+        text = '"NickServ" { "alice" { "kc_id_prev" "%s"; "lastseen" "1"; }; };' % ALICE_ID
+        report = self.bind_text(text, {'alice': [ALICE_UUID]})
+        self.assertEqual(report.bound, {})
+        self.assertEqual([tuple(r) for r in report.replaced_id], [('alice', ALICE_ID)])
+        self.assertTrue(report.needs_a_look())
+        self.assertEqual(bki.write_bound(text, bki.parse(text), report.bound), text)
+
+    def test_replaced_id_list_form_is_not_bound(self):
+        # newest first, as X3 writes it; an entry in UUID form is compared after normalising
+        for prev in ('("%s", "%s")' % (bki.compact_id(OTHER_UUID), ALICE_ID),
+                     '("%s", "%s")' % (bki.compact_id(OTHER_UUID), ALICE_UUID)):
+            report = self.bind_text('"NickServ" { "alice" { "kc_id_prev" %s; }; };' % prev,
+                                    {'alice': [ALICE_UUID]})
+            self.assertEqual(report.bound, {}, prev)
+            self.assertEqual([tuple(r) for r in report.replaced_id], [('alice', ALICE_ID)], prev)
+
+    def test_a_replaced_id_list_without_the_candidate_binds(self):
+        report = self.bind_text('"NickServ" { "alice" { "kc_id_prev" ("%s", "%s"); }; };'
+                                % (bki.compact_id(OTHER_UUID), bki.compact_id(BOB_UUID)), {'alice': [ALICE_UUID]})
+        self.assertEqual(report.bound, {'alice': ALICE_ID})
+        self.assertEqual(report.replaced_id, [])
+
+    def test_a_malformed_kc_id_prev_is_an_error(self):
+        text = '"NickServ" { "alice" { "kc_id_prev" { "x" "y"; }; }; };'
+        report = self.bind_text(text, {'alice': [ALICE_UUID]})
+        self.assertEqual(report.bound, {})
+        self.assertEqual([e.handle for e in report.errors], ['alice'])
+        self.assertIn('kc_id_prev', report.errors[0].error)
+
+
+class StubKeycloak(bki.KeycloakClient):
+    """The real client with its HTTP layer (_open) replaced: a token, and an
+    exact username search that ignores letter case, as Keycloak's does."""
+
+    def __init__(self, users):
+        super().__init__({'url': 'http://kc.stub', 'realm': 'r', 'client_id': 'c', 'secret': 's'})
+        self.users = users              # [(username, uuid)]
+        self.queries = []
+
+    def _open(self, request, what):
+        url = urllib.parse.urlsplit(request.full_url)
+        if url.path.endswith('/protocol/openid-connect/token'):
+            return {'access_token': 'token', 'expires_in': 300}
+        self.queries.append(url.query)
+        query = urllib.parse.parse_qs(url.query)
+        if query.get('exact') != ['true']:
+            raise AssertionError('the user search must be exact: %s' % url.query)
+        name = query['username'][0]
+        return [{'id': uuid, 'username': username} for username, uuid in self.users
+                if username.lower() == name.lower()]
+
+
+class RealLookupTest(unittest.TestCase):
+    def test_real_lookup_finds_the_other_bracket_spelling(self):
+        keycloak = StubKeycloak([('foo{1}', ALICE_UUID)])
+        self.assertEqual(keycloak.lookup('Foo[1]'), [{'id': ALICE_UUID, 'username': 'foo{1}'}])
+        self.assertEqual(len(keycloak.queries), 4)            # [ and ] each have two spellings
+        self.assertIn('username=Foo%5B1%5D&exact=true&briefRepresentation=true', keycloak.queries)
+        self.assertIn('username=Foo%7B1%7D&exact=true&briefRepresentation=true', keycloak.queries)
+        report = bki.bind(bki.parse('"NickServ" { "Foo[1]" { }; };'), StubKeycloak([('foo{1}', ALICE_UUID)]).lookup,
+                          None, default_rules())
+        self.assertEqual(report.bound, {'Foo[1]': ALICE_ID})
+
+    def test_real_lookup_returns_users_of_every_spelling(self):
+        keycloak = StubKeycloak([('foo[1]', ALICE_UUID), ('foo{1}', OTHER_UUID), ('a|b', BOB_UUID)])
+        self.assertEqual(sorted(u['id'] for u in keycloak.lookup('foo[1]')), sorted([ALICE_UUID, OTHER_UUID]))
+        self.assertEqual([u['id'] for u in keycloak.lookup('A\\B')], [BOB_UUID])
+        report = bki.bind(bki.parse('"NickServ" { "foo[1]" { }; };'), keycloak.lookup, None, default_rules())
+        self.assertEqual(report.bound, {})
+        self.assertEqual([a.handle for a in report.ambiguous], ['foo[1]'])
+
+    def test_real_lookup_merges_a_user_seen_twice(self):
+        class Repeating(StubKeycloak):
+            def _open(self, request, what):
+                answer = super()._open(request, what)
+                return answer if isinstance(answer, dict) else [{'id': ALICE_UUID, 'username': 'x[y'}]
+        self.assertEqual(Repeating([]).lookup('x[y'), [{'id': ALICE_UUID, 'username': 'x[y'}])
+
+    def test_real_lookup_refuses_a_name_over_the_cap(self):
+        keycloak = StubKeycloak([('alice', ALICE_UUID)])
+        self.assertEqual(len(bki.fold_spellings('[]{}|^')), 64)
+        over = ['a[]{}|^~', 'b[[[[[[[', 'c~~~~~~~', 'd\\\\\\\\\\\\\\', 'e]]]]]]]', 'f}}}}}}}']
+        text = '"NickServ" { %s "alice" { }; };' % ''.join('"%s" { };' % n.replace('\\', '\\\\') for n in over)
+        report = bki.bind(bki.parse(text), keycloak.lookup, None, default_rules())
+        self.assertEqual([e.handle for e in report.errors], over)
+        for e in report.errors:
+            self.assertIn('more than 6', e.error)
+        self.assertEqual(report.bound, {'alice': ALICE_ID})   # six refusals are not Keycloak failures
+        self.assertEqual(keycloak.queries, ['username=alice&exact=true&briefRepresentation=true'])
+
+
 class WriteTest(unittest.TestCase):
     def test_output_differs_only_by_inserted_kc_id_lines(self):
         text = read_fixture()
@@ -470,6 +571,69 @@ class CommandLineTest(TempDirTest):
         code, out, err = run_main(['--db', self.db, '--conf', self.conf], FakeKeycloak({}))
         self.assertEqual(code, 1)
         self.assertIn('line 2', err)
+
+
+    def test_replaced_id_is_exit_2_and_reported(self):
+        with open(self.db, 'w') as f:
+            f.write('"NickServ" {\n"alice" { "kc_id_prev" ("%s"); "lastseen" "1"; };\n};\n' % ALICE_ID)
+        report_path = os.path.join(self.tmp, 'report.json')
+        code, out, err = run_main(['--db', self.db, '--conf', self.conf, '--json', report_path],
+                                  FakeKeycloak({'alice': [ALICE_UUID]}))
+        self.assertEqual(code, 2, out + err)
+        self.assertIn('alice: %s' % ALICE_ID, out)
+        self.assertIn('an oper must REBIND it', out)
+        self.assertIn('replaced id: 1', out)
+        self.assertIn('bound now: 0', out)
+        with open(report_path) as f:
+            self.assertIn('"replaced_id": [', f.read())
+
+    def out_run(self):
+        target = os.path.join(self.tmp, 'x3.db.new')
+        code, out, err = run_main(['--db', self.db, '--conf', self.conf, '--out', target],
+                                  FakeKeycloak(fixture_users()))
+        return target, code, out, err
+
+    def test_a_failed_write_leaves_no_out_file(self):
+        with mock.patch.object(bki.os, 'fsync', side_effect=OSError(errno.ENOSPC, 'No space left on device')):
+            target, code, out, err = self.out_run()
+        self.assertEqual(code, 1)
+        self.assertFalse(os.path.lexists(target))
+        self.assertIn('No space left on device', err)
+        self.assertIn('removed', err)
+        self.assertEqual(read_fixture(self.db), read_fixture())
+
+    def test_a_failed_verification_leaves_no_out_file(self):
+        for failure in (bki.VerifyError('the new file differs'), RuntimeError('something unexpected')):
+            with mock.patch.object(bki, 'verify_output', side_effect=failure):
+                target, code, out, err = self.out_run()
+            self.assertEqual(code, 1, failure)
+            self.assertFalse(os.path.lexists(target), failure)
+            self.assertIn(str(failure), err)
+            self.assertNotIn('Traceback', err)
+
+    def test_an_interrupt_removes_the_out_file_and_is_raised(self):
+        with mock.patch.object(bki, 'verify_output', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.out_run()
+        self.assertFalse(os.path.lexists(os.path.join(self.tmp, 'x3.db.new')))
+
+    def test_a_failed_removal_names_the_leftover_file(self):
+        with mock.patch.object(bki.os, 'fsync', side_effect=OSError(errno.EIO, 'Input/output error')), \
+                mock.patch.object(bki.os, 'unlink', side_effect=PermissionError(errno.EACCES, 'Permission denied')):
+            target, code, out, err = self.out_run()
+        self.assertEqual(code, 1)
+        self.assertNotIn('Traceback', err)
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        self.assertIn('could not remove the partial file %s' % target, err)
+
+    def test_a_file_that_was_already_there_is_never_removed(self):
+        existing = os.path.join(self.tmp, 'exists.db')
+        with open(existing, 'w') as f:
+            f.write('keep me')
+        problem = bki._write_new_file(existing, b'new', lambda: None)
+        self.assertIn('exists', problem)
+        with open(existing) as f:
+            self.assertEqual(f.read(), 'keep me')
 
 
 if __name__ == '__main__':
