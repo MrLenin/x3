@@ -38,46 +38,64 @@ ioset_kevent_init(void)
     return kq_fd >= 0;
 }
 
-/* Add or delete one filter of fd.  One change per call: when a change
- * fails and kevent() has no room to report it, it returns at once without
- * making the changes after it.  A delete of a filter that is not there
- * (ENOENT) is what was wanted, and is not an error. */
-static void
-ioset_kevent_change(struct io_fd *fd, short filter, unsigned short flags)
-{
-    struct kevent change;
-    int res;
+/* The filters registered for an io_fd (fd->engine_bits). */
+#define KEV_READ  1
+#define KEV_WRITE 2
 
-    EV_SET(&change, fd->fd, filter, flags, 0, 0, fd);
-    res = kevent(kq_fd, &change, 1, NULL, 0, NULL);
-    if (res < 0 && !((flags & EV_DELETE) && errno == ENOENT)) {
-	log_module(MAIN_LOG, LOG_ERROR, "kevent() %s of fd %d failed: %s", (flags & EV_DELETE) ? "delete" : "add", fd->fd, strerror(errno));
+/* Register (on) or drop (!on) one filter of fd, if it is not so already.
+ * Only changes are sent: libkqueue (kqueue on Linux) refuses an EV_ADD of
+ * a filter that is already there, which BSD takes as a modify, so
+ * re-adding on every update would fail there.  One change per call: when
+ * a change fails and kevent() has no room to report it, it returns at
+ * once without making the changes after it.  A delete of a filter that
+ * is not there (ENOENT) or of a closed descriptor (EBADF) leaves what was
+ * wanted, and is not an error. */
+static void
+ioset_kevent_change(struct io_fd *fd, short filter, int on)
+{
+    unsigned int bit = (filter == EVFILT_READ) ? KEV_READ : KEV_WRITE;
+    struct kevent change;
+
+    if (!on == !(fd->engine_bits & bit))
+        return;
+    EV_SET(&change, fd->fd, filter, on ? EV_ADD : EV_DELETE, 0, 0, fd);
+    if (kevent(kq_fd, &change, 1, NULL, 0, NULL) < 0
+        && (on || (errno != ENOENT && errno != EBADF))) {
+	log_module(MAIN_LOG, LOG_ERROR, "kevent() %s of the %s filter of fd %d failed: %s",
+	           on ? "add" : "delete", (filter == EVFILT_READ) ? "read" : "write", fd->fd, strerror(errno));
+        if (on)
+            return;             /* not registered */
     }
+    if (on)
+        fd->engine_bits |= bit;
+    else
+        fd->engine_bits &= ~bit;
 }
 
 static void
 ioset_kevent_add(struct io_fd *fd)
 {
-    if (!fd->no_reads)
-        ioset_kevent_change(fd, EVFILT_READ, EV_ADD);
-    if (fd_wants_writes(fd))
-        ioset_kevent_change(fd, EVFILT_WRITE, EV_ADD);
+    ioset_kevent_change(fd, EVFILT_READ, !fd->no_reads);
+    ioset_kevent_change(fd, EVFILT_WRITE, fd_wants_writes(fd));
 }
 
+/* Dropped even when the descriptor is closed already: BSD dropped them at
+ * the close (the deletes answer EBADF), but libkqueue does not see a
+ * close, and a filter left behind would make a later EV_ADD for a
+ * descriptor that reuses the number fail -- X3 would never hear from
+ * that socket. */
 static void
-ioset_kevent_remove(struct io_fd *fd, int closed)
+ioset_kevent_remove(struct io_fd *fd, UNUSED_ARG(int closed))
 {
-    if (!closed) {
-        ioset_kevent_change(fd, EVFILT_READ, EV_DELETE);
-        ioset_kevent_change(fd, EVFILT_WRITE, EV_DELETE);
-    }
+    ioset_kevent_change(fd, EVFILT_READ, 0);
+    ioset_kevent_change(fd, EVFILT_WRITE, 0);
 }
 
 static void
 ioset_kevent_update(struct io_fd *fd)
 {
-    ioset_kevent_change(fd, EVFILT_READ, fd->no_reads ? EV_DELETE : EV_ADD);
-    ioset_kevent_change(fd, EVFILT_WRITE, fd_wants_writes(fd) ? EV_ADD : EV_DELETE);
+    ioset_kevent_change(fd, EVFILT_READ, !fd->no_reads);
+    ioset_kevent_change(fd, EVFILT_WRITE, fd_wants_writes(fd));
 }
 
 static void

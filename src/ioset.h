@@ -59,6 +59,8 @@ struct io_fd {
     /* Private to ioset.c: closed during an event pass, freed after it. */
     struct io_fd *closed_next;
     unsigned int closed : 1;
+    /* Private to the I/O engine (kevent: the filters it has registered). */
+    unsigned int engine_bits : 2;
 };
 /* Runs once per ioset_run() pass, before the wait is computed.  Returns
  * the number of milliseconds until it must run again, or -1 for no
