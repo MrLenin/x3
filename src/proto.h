@@ -81,6 +81,9 @@ struct cManagerNode
     int			enabled;
 };
 
+/* The uplink manager (main-common.c). */
+extern struct cManagerNode cManager;
+
 #ifdef WITH_PROTOCOL_P10
 struct server* GetServerN(const char *numeric);
 struct userNode* GetUserN(const char *numeric);

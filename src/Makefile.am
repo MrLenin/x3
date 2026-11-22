@@ -1,4 +1,4 @@
-AUTOMAKE_OPTIONS = subdir-objects
+AUTOMAKE_OPTIONS = subdir-objects serial-tests
 AM_CPPFLAGS = @RX_INCLUDES@ -I$(srcdir) -DSYSCONFDIR=\"@sysconfdir@\" -DPKGDATADIR=\"@datadir@/x3\" -DLOCALSTATEDIR=\"@localstatedir@/x3\"
 LIBS = @LIBS@ @RX_LIBS@
 TRACK = @TRACK@
@@ -9,7 +9,11 @@ PY_LIBS = @PY_LIBS@
 
 bin_PROGRAMS = x3
 noinst_PROGRAMS = slab-read
-EXTRA_PROGRAMS = checkdb globtest x3kc-test
+EXTRA_PROGRAMS = checkdb globtest
+# The Keycloak backend's standalone asserts (built with or without
+# Keycloak; the Keycloak parts only with it): make check.
+check_PROGRAMS = x3kc-test
+TESTS = x3kc-test
 noinst_DATA = \
 	chanserv.help \
 	global.help \

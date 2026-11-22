@@ -63,11 +63,10 @@ int x3kc_failed_password(enum x3kc_result res);
 unsigned int x3kc_queue_slots(unsigned int max_pending);
 
 /* The seam's two queues for calls past their share of the slots: queued
- * look-ups (a user or a stamp waits on each, and its deadline runs from the
- * call) and queued deletes (nobody waits; the deadline runs from the
- * request's start).  Look-ups go ahead of deletes, so an expiry run's
- * thousands of deletes never make a look-up miss its deadline; each queue
- * is first come, first served. */
+ * look-ups (a stamped user waits on each) and queued deletes (nobody
+ * waits); either's deadline runs from its request's start.  Look-ups go
+ * ahead of deletes, so an expiry run's thousands of deletes never hold a
+ * stamp's look-up back; each queue is first come, first served. */
 enum x3kc_queue_pick {
     X3KC_QUEUE_NONE,            /* nothing starts now */
     X3KC_QUEUE_LOOKUP,          /* the oldest queued look-up starts */

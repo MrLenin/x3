@@ -78,10 +78,10 @@ static char *group_cache_id;
  * A queued look-up or delete is a record that has not reached kc yet
  * (`queued`): each waits in its own first-come, first-served queue, and
  * both start within the same share of the slots, look-ups first
- * (x3kc_queue_next()).  A queued look-up's deadline runs from the call
- * (its caller is waiting); a queued delete has none until it starts
- * (nobody waits on it), so an expiry run's deletes may wait as long as it
- * takes, but never in front of a look-up.
+ * (x3kc_queue_next()).  Neither has a deadline until it starts (from
+ * then on, keycloak_timeout): a netjoin's stamp look-ups each get their
+ * full time with Keycloak however long they waited, and an expiry run's
+ * deletes may wait as long as it takes, but never in front of a look-up.
  * At exit every record is `dead`: kc's callbacks for it free it and answer
  * no one. */
 enum x3kc_kind { KIND_LOGIN, KIND_LOOKUP, KIND_DELETE, KIND_SET_OPER };
@@ -106,7 +106,8 @@ struct x3kc_rec {
     unsigned int group_done : 1;
     unsigned int attr_done : 1;         /* set_oper: the attribute is written */
     unsigned int wrote : 1;             /* set_oper: some write succeeded */
-    char *account;                      /* queued look-up: the name */
+    unsigned int arm_at_start : 1;      /* queued look-up: the deadline runs from its start */
+    char *account;                      /* queued look-up, login: the name */
     /* set_oper */
     enum x3kc_step step;
     unsigned long gen;
@@ -427,9 +428,8 @@ static void
 deadline_note(struct x3kc_rec *r)
 {
     if (quiet_note(QUIET_DEADLINE))
-        log_module(KC_LOG, LOG_WARNING, "Keycloak did not answer a %s within %lu ms%s; further calls without an answer are counted, one line per %us.",
-                   kind_name(r->kind), deadline_ms(), r->queued ? " (it was still waiting for a free slot)" : "",
-                   QUIET_SUMMARY_SECS);
+        log_module(KC_LOG, LOG_WARNING, "Keycloak did not answer a %s within %lu ms; further calls without an answer are counted, one line per %us.",
+                   kind_name(r->kind), deadline_ms(), QUIET_SUMMARY_SECS);
 }
 
 /* A call kc answered with a failure that is not Keycloak's verdict on the
@@ -444,7 +444,9 @@ failure_note(const char *what, int result)
                    what, result, QUIET_SUMMARY_SECS);
 }
 
-/* The deadline: keycloak_timeout ms after the call. */
+/* The deadline: keycloak_timeout ms after the call, or for a queued
+ * look-up or a delete after its request starts (a queued call has none
+ * while it waits). */
 static void
 rec_deadline(void *arg)
 {
@@ -516,7 +518,7 @@ login_cb(int result, const struct kc_access_token *token, const char *reason, vo
 {
     struct x3kc_rec *r = data;
     char sub[64], kcid[23], raw_email[X3KC_EMAIL_MAX + 2], email_buf[X3KC_EMAIL_MAX + 1];
-    char reason_buf[X3KC_REASON_MAX + 1];
+    char reason_buf[X3KC_REASON_MAX + 1], username[256];
     const char *email = NULL;
     enum x3kc_result res;
 
@@ -535,6 +537,18 @@ login_cb(int result, const struct kc_access_token *token, const char *reason, vo
             log_module(KC_LOG, LOG_ERROR, "Keycloak accepted a login but its answer has no usable user id (an ID token with a UUID \"sub\"); is the openid scope allowed for client %s?",
                        nickserv_conf.keycloak_client_id);
             res = X3KC_UNREACHABLE;
+        } else if (!kc_jwt_extract_claim(token->id_token, "preferred_username", username, sizeof(username))) {
+            log_module(KC_LOG, LOG_ERROR, "Keycloak accepted a login for %s but its ID token has no \"preferred_username\"; is the profile scope allowed for client %s?  Refused.",
+                       r->account, nickserv_conf.keycloak_client_id);
+            res = X3KC_UNREACHABLE;
+        } else if (irccasecmp(username, r->account)) {
+            /* The password grant can log a user in by another name than
+             * its username (its email address, with "Login with email"
+             * on), and X3 folds names as IRC does, Keycloak as it does:
+             * two Keycloak users must never end up on one handle. */
+            log_module(KC_LOG, LOG_WARNING, "Keycloak accepted the password given for %s as its user \"%s\" (id %s), which is another name; refused.",
+                       r->account, username, kcid);
+            res = X3KC_REJECTED;
         } else if (kc_jwt_extract_claim(token->id_token, "email", raw_email, sizeof(raw_email))) {
             email = seam_email(raw_email, email_buf);
         }
@@ -561,6 +575,11 @@ x3kc_login(const char *account, const char *password, x3kc_login_cb cb, void *da
         return;
     }
     r->cb.login = cb;
+    /* For the username check when Keycloak accepts. */
+    if (!(r->account = strdup(account))) {
+        rec_answer(r, X3KC_UNREACHABLE, NULL, NULL, NULL);
+        return;
+    }
     if (rec_arm(r) != 0)
         return;
     rec_count(r);
@@ -604,6 +623,11 @@ lookup_cb(int result, const struct kc_user *user, void *data)
 static void
 lookup_start(struct x3kc_rec *r, const char *account)
 {
+    /* A look-up that may queue (a stamp's) has its deadline from here,
+     * as a delete does: one that waited behind a netjoin's look-ups still
+     * gets its full keycloak_timeout with Keycloak. */
+    if (r->arm_at_start && rec_arm(r) != 0)
+        return;
     rec_count(r);
     /* kc copies account before it can call back (and free r with it). */
     if (kc_user_get(account, lookup_cb, r) != 0)
@@ -628,7 +652,8 @@ x3kc_lookup(const char *account, int queue, x3kc_user_cb cb, void *data)
         return;
     }
     r->cb.user = cb;
-    if (rec_arm(r) != 0)
+    r->arm_at_start = queue ? 1 : 0;
+    if (!queue && rec_arm(r) != 0)
         return;
     /* Behind any look-up already waiting, so its queue stays first come,
      * first served (ahead of waiting deletes); and only within the queued

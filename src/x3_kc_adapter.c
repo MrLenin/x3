@@ -301,7 +301,12 @@ x3_kc_timer_add(unsigned long ms, void (*callback)(void *data), void *data)
 
 /* Take timer out of the list.  Returns 0 if it is not there: only the
  * handle's address is compared, so a handle that already fired (and was
- * freed) is never dereferenced. */
+ * freed) is never dereferenced.  That is not ABA-safe: once a timer has
+ * fired and been freed, a new timer may get the same address, and a late
+ * cancel through the stale handle would remove the new one.  The callers
+ * never cancel a spent handle -- kc drops its handle when a timer fires,
+ * and the seam sets its own to NULL in the callback (rec_deadline(),
+ * quiet_summary()) -- so this stays safe as long as they keep to that. */
 static int
 kc_timer_unlink(struct kc_timer *timer)
 {

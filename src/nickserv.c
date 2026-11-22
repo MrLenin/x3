@@ -4361,12 +4361,6 @@ static NICKSERV_FUNC(cmd_authcookie)
         reply("NSMSG_KC_WEB_RESET", nickserv_conf.keycloak_account_url);
         return 0;
     }
-    if (!nickserv_conf.email_enabled) {
-        /* Defined in Keycloak mode whatever email_enabled says; a rehash
-         * may since have turned Keycloak off. */
-        reply("MSG_COMMAND_DISABLED", argv[0]);
-        return 0;
-    }
 #endif
     NICKSERV_MIN_PARMS(2);
     if (user->handle_info) {
@@ -4476,12 +4470,6 @@ static NICKSERV_FUNC(cmd_resetpass)
         reply("NSMSG_KC_WEB_RESET", nickserv_conf.keycloak_account_url);
         return 0;
     }
-    if (!nickserv_conf.email_enabled) {
-        /* Defined in Keycloak mode whatever email_enabled says; a rehash
-         * may since have turned Keycloak off. */
-        reply("MSG_COMMAND_DISABLED", argv[0]);
-        return 0;
-    }
 #endif
     NICKSERV_MIN_PARMS(3);
     if(argc >= 4 && !strcmp(argv[3], "WEBLINK"))
@@ -4521,12 +4509,6 @@ static NICKSERV_FUNC(cmd_cookie)
 #ifdef WITH_KEYCLOAK
     if (nickserv_conf.keycloak_enable) {
         reply("NSMSG_KC_WEB_RESET", nickserv_conf.keycloak_account_url);
-        return 0;
-    }
-    if (!nickserv_conf.email_enabled) {
-        /* Defined in Keycloak mode whatever email_enabled says; a rehash
-         * may since have turned Keycloak off. */
-        reply("MSG_COMMAND_DISABLED", argv[0]);
         return 0;
     }
 #endif
@@ -5287,13 +5269,6 @@ static OPTION_FUNC(opt_email)
     if (nickserv_conf.keycloak_enable && argc > 1) {
         if (!(noreply))
             reply("NSMSG_KC_WEB_ACCOUNT", nickserv_conf.keycloak_account_url);
-        return 0;
-    }
-    if (!nickserv_conf.keycloak_enable && !nickserv_conf.email_enabled) {
-        /* (As for RESETPASS: defined in Keycloak mode, which a rehash may
-         * since have turned off.)  Silent when SET lists the settings. */
-        if (argc > 0 && !(noreply))
-            reply("MSG_COMMAND_DISABLED", argv[0]);
         return 0;
     }
 #endif
@@ -7068,8 +7043,6 @@ static int nickserv_sasl_announce_armed;
 static void
 nickserv_sasl_announce(UNUSED_ARG(void *data))
 {
-    extern struct cManagerNode cManager;
-
     nickserv_sasl_announce_armed = 0;
     if (!nickserv_conf.sasl_announce)
         return;

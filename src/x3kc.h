@@ -42,7 +42,8 @@ enum x3kc_result {
  *
  * More of the contract:
  *   - Each call is answered within keycloak_timeout ms of being made
- *     (a delete: of its request starting)
+ *     (a delete, and a look-up with `queue` set: of its request starting;
+ *     while such a call waits for a slot it has no deadline)
  *     (X3KC_UNREACHABLE at that deadline if Keycloak has not answered; a
  *     later answer is dropped).  A call made of several requests (set_oper)
  *     has one deadline for the whole call.
@@ -93,12 +94,16 @@ void x3kc_init(void);
 /* Checks account's password with a password grant.  On X3KC_OK, kcid is
  * the user's id (from the ID token's "sub") and email the token's "email"
  * claim (NULL when absent).  reason is Keycloak's own text for a refusal,
- * when it gave one.  The password is not kept. */
+ * when it gave one.  X3KC_REJECTED: Keycloak accepted the password, but
+ * for a user whose username ("preferred_username") is not account under
+ * IRC case folding (logged).  The password is not kept. */
 void x3kc_login(const char *account, const char *password, x3kc_login_cb cb, void *data);
 
 /* Looks a Keycloak user up by name: X3KC_OK with its id and email, or
- * X3KC_NOT_FOUND.  With `queue` set it waits behind the look-ups already
- * waiting, never behind a queued delete. */
+ * X3KC_NOT_FOUND.  With `queue` set (a stamp's look-up) it waits behind the
+ * look-ups already waiting, never behind a queued delete, and its deadline
+ * runs from its request's start; without, it is answered X3KC_BUSY over
+ * the cap and its deadline runs from the call. */
 void x3kc_lookup(const char *account, int queue, x3kc_user_cb cb, void *data);
 
 /* Deletes the Keycloak user with this id.  Never answered X3KC_BUSY for
