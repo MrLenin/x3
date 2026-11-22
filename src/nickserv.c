@@ -8099,11 +8099,10 @@ handle_account(struct userNode *user, const char *stamp)
                 string_list_append(hi->masks, mask_canonicalized);
             }
 
-            if(email) {
+            if(email)
                 nickserv_set_email_addr(hi, email);
-                free(email);
-            }
         }
+        free(email);
     }
 #endif
 
