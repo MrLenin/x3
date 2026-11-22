@@ -327,21 +327,48 @@
         //
         // Keycloak side: X3 needs a confidential client of its own (not
         // the ircd's) with direct access grants enabled and the "email"
-        // scope on its tokens, and a service account allowed to view,
-        // query and manage users (realm-management: view-users,
-        // query-users, manage-users).
+        // scope on its tokens, and a service account holding the
+        // realm-management role manage-users (it covers every read and
+        // write X3 makes; nothing wider is needed).  For the addresses
+        // below to be useful the realm should allow self-registration and
+        // password reset ("Forgot password").
+        //
+        // Accounts are bound to their Keycloak user by its id (kc_id in
+        // x3.db): every write X3 makes goes by that stored id, never by
+        // name.  An account with no stored id is X3's alone; nothing X3
+        // does to it touches Keycloak.  Bind existing accounts with
+        // tools/bind-keycloak-ids.py (tools/README.bind-keycloak-ids)
+        // before switching from LDAP.
+        //
+        // Commands that change Keycloak-held data are off and answer with
+        // an address: REGISTER and OREGISTER (keycloak_register_url),
+        // PASS, SET PASSWORD, SET EMAIL with a value (keycloak_account_url),
+        // RESETPASS, AUTHCOOKIE, COOKIE (keycloak_account_url).  A user's
+        // own UNREGISTER, CHECKPASS and RENAME are refused.  RESETPASS,
+        // AUTHCOOKIE, COOKIE and SET EMAIL exist in Keycloak mode whatever
+        // email_enabled says; on a network whose AuthServ already has
+        // command bindings in x3.db, bind them once with OpServ
+        // (BIND AuthServ RESETPASS *nickserv.resetpass, and the same for
+        // AUTHCOOKIE and COOKIE).
         //"keycloak_enable" "0";
         //"keycloak_url" "https://keycloak.yournetwork.org"; // base address, no trailing slash
         //"keycloak_realm" "afternet";
         //"keycloak_client_id" "x3";
         //"keycloak_client_secret" "xxxxxxxxxxx"; // never written to any log
         //// Create the X3 account on the first successful Keycloak login
-        //// of a name X3 does not know (as ldap_autocreate).
+        //// of a name X3 does not know (as ldap_autocreate), or when a
+        //// server announces a login for such a name (X3 looks the name up
+        //// in Keycloak first).  An announced login with no Keycloak id
+        //// and a non-zero account timestamp (X3's own old stamp) never
+        //// creates an account.
         //"keycloak_autocreate" "1";
-        //// Let X3 change Keycloak: delete the user when an account is
-        //// unregistered, and write the oper group and the level attribute
-        //// below.  0 = X3 only reads.  X3 never creates a Keycloak user
-        //// or changes a password or email address, whatever this says.
+        //// Let X3 change Keycloak: delete the user (by its stored id)
+        //// when an account is unregistered by an oper (OUNREGISTER, MERGE,
+        //// SEARCH UNREGISTER) or expires, and write the oper group and the
+        //// level attribute below.  A delete is skipped while another
+        //// account holds the same Keycloak id.  0 = X3 only reads.  X3
+        //// never creates a Keycloak user or changes a password or email
+        //// address, whatever this says.
         //"keycloak_writeback" "0";
         //// Where users change their password and email address, and
         //// recover a lost password: X3's replies to those commands give
@@ -355,7 +382,9 @@
         //// keycloak_field_oslevel set, an OpServ level change (ACCESS,
         //// OSET LEVEL) of an account bound to a Keycloak user is made in
         //// Keycloak first; the level in X3 changes only once Keycloak
-        //// confirmed (during an outage levels cannot be changed).
+        //// confirmed (during an outage levels cannot be changed).  A
+        //// promotion writes the attribute, then adds the group; a
+        //// demotion removes the group first.  Level changes are audited.
         //"keycloak_oper_group" "/opers";
         //"keycloak_oper_group_level" "99"; // must be above this level to be put in the group
         //// The user attribute that receives the account's OpServ level.
@@ -368,10 +397,14 @@
         //// limit for a call that makes several requests).  Keep it below
         //// the ircd's login timeout (3 seconds by default).  0 = 10 seconds.
         //"keycloak_timeout" "2500";
-        //// Requests in flight before new ones are refused as busy (a
-        //// look-up for a login a server announces waits its turn instead,
-        //// within keycloak_timeout, and such look-ups leave a quarter of
-        //// the slots free for logins).  At least 1.
+        //// Requests in flight before new ones are refused as busy.  Two
+        //// kinds wait their turn instead: look-ups for logins a server
+        //// announces (within keycloak_timeout from the announcement) and
+        //// deletes beyond the limit (a bulk unregister or expiry); waiting
+        //// look-ups go first.  Together they use at most
+        //// max(1, keycloak_max_pending - max(1, keycloak_max_pending / 4))
+        //// slots, so a quarter (at least one, from 2 up) stays free for
+        //// logins.  At least 1; 0 is refused.
         //"keycloak_max_pending" "64";
         //// Announce X3's SASL mechanism list to the network (the
         //// "SASL * * M :PLAIN,EXTERNAL" line), once linked and once per
