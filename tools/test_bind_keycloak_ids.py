@@ -489,6 +489,31 @@ class WriteTest(unittest.TestCase):
                 bki.verify_output(db, bad, bound)
 
 
+class ReportListsTest(unittest.TestCase):
+    """What the report lists beyond the bindings it makes."""
+
+    def bind_text(self, text, users=None):
+        return bki.bind(bki.parse(text), fake_lookup(users), None, default_rules())
+
+    def test_a_bound_handle_whose_keycloak_user_is_gone_is_listed(self):
+        report = self.bind_text('"NickServ" { "alice" { "kc_id" "%s"; }; };' % ALICE_ID, {})
+        self.assertEqual(report.already_bound, 0)
+        self.assertEqual([tuple(b) for b in report.bound_no_user], [('alice', ALICE_ID)])
+        self.assertTrue(report.needs_a_look())
+
+    def test_handles_sharing_a_kc_id_are_reported(self):
+        report = self.bind_text('"NickServ" { "alice" { "kc_id" "%s"; }; "bob" { "kc_id" "%s"; }; '
+                                '"carol" { "kc_id" "%s"; }; };' % (ALICE_ID, ALICE_ID, CAROL_STORED),
+                                {'alice': [ALICE_UUID], 'carol': [CAROL_KC_UUID]})
+        self.assertEqual([(s.id, list(s.handles)) for s in report.shared_id], [(ALICE_ID, ['alice', 'bob'])])
+        self.assertTrue(report.needs_a_look())
+
+    def test_no_user_entries_carry_the_opserv_level(self):
+        report = self.bind_text('"NickServ" { "oper1" { "opserv_level" "900"; }; "plain" { }; '
+                                '"odd" { "opserv_level" "x"; }; };', {})
+        self.assertEqual({n.handle: n.opserv_level for n in report.no_user}, {'oper1': 900, 'plain': 0, 'odd': 0})
+
+
 class CommandLineTest(TempDirTest):
     def test_refuses_to_overwrite_its_input(self):
         before = snapshot(self.tmp)
@@ -524,7 +549,7 @@ class CommandLineTest(TempDirTest):
         self.assertIn('bound now: 2', out)
 
     def test_out_writes_a_new_verified_file(self):
-        target = os.path.join(self.tmp, 'x3.db.new')
+        target = os.path.join(self.tmp, 'x3.db.bound')
         report_path = os.path.join(self.tmp, 'report.json')
         code, out, err = run_main(['--db', self.db, '--conf', self.conf, '--out', target, '--json', report_path],
                                   FakeKeycloak(fixture_users()))
@@ -588,7 +613,7 @@ class CommandLineTest(TempDirTest):
             self.assertIn('"replaced_id": [', f.read())
 
     def out_run(self):
-        target = os.path.join(self.tmp, 'x3.db.new')
+        target = os.path.join(self.tmp, 'x3.db.bound')
         code, out, err = run_main(['--db', self.db, '--conf', self.conf, '--out', target],
                                   FakeKeycloak(fixture_users()))
         return target, code, out, err
@@ -615,7 +640,7 @@ class CommandLineTest(TempDirTest):
         with mock.patch.object(bki, 'verify_output', side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 self.out_run()
-        self.assertFalse(os.path.lexists(os.path.join(self.tmp, 'x3.db.new')))
+        self.assertFalse(os.path.lexists(os.path.join(self.tmp, 'x3.db.bound')))
 
     def test_a_failed_removal_names_the_leftover_file(self):
         with mock.patch.object(bki.os, 'fsync', side_effect=OSError(errno.EIO, 'Input/output error')), \
@@ -625,6 +650,47 @@ class CommandLineTest(TempDirTest):
         self.assertNotIn('Traceback', err)
         self.assertEqual(len(err.strip().splitlines()), 1)
         self.assertIn('could not remove the partial file %s' % target, err)
+
+    def test_out_gets_the_input_owner_and_mode(self):
+        os.chmod(self.db, 0o640)
+        st = os.stat(self.db)
+        with mock.patch.object(bki.os, 'chown') as chown:
+            target, code, out, err = self.out_run()
+        self.assertEqual(code, 2, err)
+        chown.assert_called_once_with(target, st.st_uid, st.st_gid)
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o640)
+        self.assertNotIn('WARNING', err)
+
+    def test_an_owner_that_cannot_be_given_is_a_warning(self):
+        with mock.patch.object(bki.os, 'chown', side_effect=PermissionError(errno.EPERM, 'Operation not permitted')):
+            target, code, out, err = self.out_run()
+        self.assertEqual(code, 2, err)                      # finished, as without the warning
+        self.assertTrue(os.path.exists(target))            # the file is kept
+        self.assertIn('WARNING', err)
+        self.assertIn('owner', err)
+        self.assertIn(target, err)
+
+    def test_json_refuses_an_existing_file(self):
+        existing = os.path.join(self.tmp, 'report.json')
+        with open(existing, 'w') as f:
+            f.write('keep me')
+        code, out, err = run_main(['--db', self.db, '--conf', self.conf, '--json', existing],
+                                  FakeKeycloak(fixture_users()))
+        self.assertEqual(code, 1)
+        self.assertIn('--json', err)
+        with open(existing) as f:
+            self.assertEqual(f.read(), 'keep me')
+
+    def test_report_text_names_the_no_user_level_and_the_new_lists(self):
+        with open(self.db, 'w') as f:
+            f.write('"NickServ" {\n"alice" { "kc_id" "%s"; };\n"bob" { "kc_id" "%s"; };\n'
+                    '"oper1" { "opserv_level" "900"; };\n};\n' % (ALICE_ID, ALICE_ID))
+        code, out, err = run_main(['--db', self.db, '--conf', self.conf], FakeKeycloak({'bob': [ALICE_UUID]}))
+        self.assertEqual(code, 2, err)
+        self.assertIn('oper1 (OpServ level 900;', out)
+        self.assertIn('until an oper REBINDs', out)
+        self.assertIn('alice: %s' % ALICE_ID, out)          # bound, no Keycloak user of that name
+        self.assertIn('%s: alice, bob' % ALICE_ID, out)      # shared
 
     def test_a_file_that_was_already_there_is_never_removed(self):
         existing = os.path.join(self.tmp, 'exists.db')

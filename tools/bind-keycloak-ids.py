@@ -12,8 +12,13 @@ that new file before it keeps it.  The input is never written.
         [--name-min 2 --name-max 30] [--out <new file>] [--json <report file>]
 
 Exit codes: 0 finished, nothing needs a look; 2 finished, but some entries
-need a look (errors, ambiguous, mismatched, replaced id, no Keycloak user); 1 usage,
-parse or verification failure.  See tools/README.bind-keycloak-ids.
+need a look (errors, ambiguous, mismatched, replaced id, no Keycloak user,
+bound with no Keycloak user of that name, shared id); 1 usage, parse or
+verification failure.  See tools/README.bind-keycloak-ids.
+
+The new file gets the input's owner and mode where the script may give
+them; where it may not (not run as root), it says so: X3 must be able to
+read and write the file it starts with.
 
 Python 3 standard library only.  Files are read and written as bytes (via
 Latin-1, one character per byte), so offsets are byte offsets and every byte
@@ -578,6 +583,17 @@ class NoUser(NamedTuple):
     handle: str
     name_allowed: bool
     matches_rule: Optional[bool]
+    opserv_level: int = 0
+
+
+class BoundNoUser(NamedTuple):
+    handle: str
+    stored: str
+
+
+class SharedId(NamedTuple):
+    id: str
+    handles: list
 
 
 class Mismatch(NamedTuple):
@@ -611,6 +627,8 @@ class Report:
     ambiguous: list = field(default_factory=list)
     errors: list = field(default_factory=list)
     replaced_id: list = field(default_factory=list)
+    bound_no_user: list = field(default_factory=list)
+    shared_id: list = field(default_factory=list)
     name_rule: Optional[tuple] = None
     outside_name_rule: list = field(default_factory=list)
     rules_source: str = 'default'
@@ -619,7 +637,8 @@ class Report:
     rules_text: str = ''
 
     def needs_a_look(self):
-        return bool(self.errors or self.ambiguous or self.mismatched or self.no_user or self.replaced_id)
+        return bool(self.errors or self.ambiguous or self.mismatched or self.no_user or self.replaced_id
+                    or self.bound_no_user or self.shared_id)
 
 
 class InputError(ValueError):
@@ -660,6 +679,16 @@ def _kc_entry(node):
     return (bool(values), values[-1] if values else None)
 
 
+def _opserv_level(node):
+    """The account's OpServ level as X3 reads it (strtoul; 0 when absent or
+    not a number)."""
+    values = [v for k, v in node.entries if irc_fold(k) == 'opserv_level']
+    if not values or not isinstance(values[-1], Str):
+        return 0
+    m = re.match(r'\s*\+?(\d+)', values[-1].value)
+    return int(m.group(1)) if m else 0
+
+
 def _replaced_ids(node):
     """(present, ids): the ids this account's binding replaced ("kc_id_prev").
     X3 reads the last such key, as a string list (newest first) or, as a
@@ -690,12 +719,18 @@ def bind(db, lookup, rule, rules, section='NickServ'):
         report.name_rule_text = rule.describe()
 
     stored_by_id = {}
+    holders = {}
     for items in groups.values():
         name, node = items[-1]
         if isinstance(node, Obj):
             present, value = _kc_entry(node)
             if isinstance(value, Str):
                 stored_by_id.setdefault(_normal_id(value.value), name)
+                holders.setdefault(_normal_id(value.value), []).append(name)
+    # Two handles holding one Keycloak user: X3 keeps that user while either
+    # holds it (an unregister of one does not delete it), and a login as it
+    # binds whichever handle has its name.  Decide which handle it belongs to.
+    report.shared_id = [SharedId(i, names) for i, names in holders.items() if len(names) > 1]
 
     failures_in_a_row = 0
     for fold, items in groups.items():
@@ -740,7 +775,9 @@ def bind(db, lookup, rule, rules, section='NickServ'):
 
         if present:
             if not ids:
-                report.already_bound += 1
+                # Keycloak has no user of that name any more: deleted, or
+                # renamed (a rename makes a second handle at its first login).
+                report.bound_no_user.append(BoundNoUser(name, stored.value))
             elif len(ids) > 1:
                 report.ambiguous.append(Ambiguous(name, ids))
             elif ids[0] == _normal_id(stored.value):
@@ -750,7 +787,8 @@ def bind(db, lookup, rule, rules, section='NickServ'):
             continue
         if not ids:
             report.no_user.append(NoUser(name, keycloak_allows(name, rules),
-                                         None if rule is None else rule.test(name)))
+                                         None if rule is None else rule.test(name),
+                                         _opserv_level(node)))
         elif len(ids) > 1:
             report.ambiguous.append(Ambiguous(name, ids))
         elif ids[0] in {_normal_id(r) for r in replaced}:
@@ -995,7 +1033,7 @@ def _arguments(argv):
                         'user profile cannot be read (default 2)')
     parser.add_argument('--name-max', type=int, default=30, help='longest username, likewise (default 30)')
     parser.add_argument('--out', help='write the bound copy to this NEW file (it must not exist)')
-    parser.add_argument('--json', help='also write the report as JSON to this file')
+    parser.add_argument('--json', help='also write the report as JSON to this NEW file (it must not exist)')
     return parser.parse_args(argv)
 
 
@@ -1032,12 +1070,22 @@ def _report_text(report, db_path, settings, section):
     block('Errors: left as it is',
           ['%s: %s' % (_shown(e.handle), e.error) for e in report.errors])
 
+    block('Bound, but Keycloak has no user of that name (deleted or renamed?); left as it is',
+          ['%s: %s' % (_shown(b.handle), b.stored) for b in report.bound_no_user])
+    block('Shared id: one Keycloak user is the kc_id of several accounts; decide which it belongs to '
+          '(REBIND the others)',
+          ['%s: %s' % (sh.id, ', '.join(_shown(h) for h in sh.handles)) for sh in report.shared_id])
+
     def no_user_line(n):
-        notes = ['Keycloak would accept the name' if n.name_allowed else 'Keycloak would refuse the name']
+        notes = ['OpServ level %d' % n.opserv_level] if n.opserv_level else []
+        notes.append('Keycloak would accept the name' if n.name_allowed else 'Keycloak would refuse the name')
         if n.matches_rule is False:
             notes.append('outside the current name rule')
         return '%s (%s)' % (_shown(n.handle), '; '.join(notes))
-    block('No Keycloak user: stays X3-local', [no_user_line(n) for n in report.no_user])
+    # Opers first: those are the accounts whose loss of login matters most.
+    no_user = sorted(report.no_user, key=lambda n: -n.opserv_level)
+    block('No Keycloak user: cannot log in through Keycloak until an oper REBINDs it to its user; '
+          'left as it is', [no_user_line(n) for n in no_user])
     block('Outside the current name rule', [_shown(h) for h in report.outside_name_rule])
 
     refused = sum(1 for n in report.no_user if not n.name_allowed)
@@ -1045,13 +1093,17 @@ def _report_text(report, db_path, settings, section):
               '  handles total: %d' % report.handles_total,
               '  bound now: %d' % len(report.bound),
               '  already bound: %d' % report.already_bound,
+              '  bound, no Keycloak user of that name: %d' % len(report.bound_no_user),
+              '  shared id: %d' % len(report.shared_id),
               '  mismatched: %d' % len(report.mismatched),
               '  replaced id: %d (detached from that Keycloak user on purpose; an oper must REBIND it)'
               % len(report.replaced_id),
               '  ambiguous: %d' % len(report.ambiguous),
               '  errors: %d' % len(report.errors),
-              '  no Keycloak user: %d (name not acceptable to Keycloak: %d / name acceptable: %d)'
-              % (len(report.no_user), refused, len(report.no_user) - refused),
+              '  no Keycloak user: %d (name not acceptable to Keycloak: %d / name acceptable: %d; '
+              'with an OpServ level: %d)'
+              % (len(report.no_user), refused, len(report.no_user) - refused,
+                 sum(1 for n in report.no_user if n.opserv_level)),
               '  outside the current name rule: %d' % len(report.outside_name_rule),
               '  name rule: %s' % (report.name_rule_text or 'not checked'),
               '  Keycloak username rules: %s' % report.rules_text]
@@ -1066,8 +1118,11 @@ def _report_json(report):
         'already_bound': report.already_bound,
         'mismatched': [{'handle': show(m.handle), 'stored': m.stored, 'keycloak': m.keycloak}
                        for m in report.mismatched],
-        'no_user': [{'handle': show(n.handle), 'name_allowed': n.name_allowed, 'matches_rule': n.matches_rule}
+        'no_user': [{'handle': show(n.handle), 'name_allowed': n.name_allowed, 'matches_rule': n.matches_rule,
+                     'opserv_level': n.opserv_level}
                     for n in report.no_user],
+        'bound_no_user': [{'handle': show(b.handle), 'stored': b.stored} for b in report.bound_no_user],
+        'shared_id': [{'id': sh.id, 'handles': [show(h) for h in sh.handles]} for sh in report.shared_id],
         'ambiguous': [{'handle': show(a.handle), 'ids': a.ids} for a in report.ambiguous],
         'replaced_id': [{'handle': show(r.handle), 'id': r.id} for r in report.replaced_id],
         'errors': [{'handle': show(e.handle), 'error': e.error} for e in report.errors],
@@ -1115,6 +1170,27 @@ def _write_new_file(path, data, check):
         return '--out: %s failed: %s%s' % (stage, exc, cleanup)
 
 
+def _keep_owner_and_mode(path, like):
+    """Give path the owner, group and mode of like.  X3 reads and rewrites
+    the file it starts with; one it cannot open makes it start with no
+    accounts at all.  Where that cannot be done (not run as root), a
+    WARNING says what to fix before X3 starts; the file is kept."""
+    st = os.stat(like)
+    try:
+        os.chmod(path, st.st_mode & 0o777)
+    except OSError as exc:
+        print('bind-keycloak-ids: WARNING: could not give %s the mode of %s (%o): %s; fix it before X3 starts'
+              % (path, like, st.st_mode & 0o777, exc.strerror or exc), file=sys.stderr)
+    try:
+        os.chown(path, st.st_uid, st.st_gid)
+    except OSError as exc:
+        print('bind-keycloak-ids: WARNING: could not give %s the owner of %s (uid %d, gid %d): %s.  '
+              'Its owner differs from the input\'s: give it the owner X3 runs as before X3 starts '
+              '(as root: chown %d:%d %s), or X3 cannot read it and starts with no accounts.'
+              % (path, like, st.st_uid, st.st_gid, exc.strerror or exc, st.st_uid, st.st_gid, path),
+              file=sys.stderr)
+
+
 def _fail(message):
     print('bind-keycloak-ids: %s' % message, file=sys.stderr)
     return 1
@@ -1137,6 +1213,8 @@ def main(argv=None, connect=None):
         for other, flag in ((args.db, '--db'), (args.conf, '--conf'), (args.out, '--out')):
             if other is not None and _same_file(args.json, other):
                 return _fail('--json is the same file as %s' % flag)
+        if os.path.lexists(args.json):
+            return _fail('--json %s already exists; it must be a new file' % args.json)
 
     try:
         db_bytes = _read(args.db)
@@ -1189,7 +1267,7 @@ def main(argv=None, connect=None):
 
     if args.json is not None:
         try:
-            with open(args.json, 'w', encoding='ascii') as f:
+            with open(args.json, 'x', encoding='ascii') as f:
                 json.dump(_report_json(report), f, indent=2)
                 f.write('\n')
         except OSError as exc:
@@ -1206,11 +1284,8 @@ def main(argv=None, connect=None):
         problem = _write_new_file(args.out, out_text.encode('latin-1'), check)
         if problem:
             return _fail(problem)
-        try:
-            os.chmod(args.out, os.stat(args.db).st_mode & 0o777)
-        except OSError:
-            pass
         print('\nwrote %s: %d kc_id entries added, verified' % (args.out, len(report.bound)))
+        _keep_owner_and_mode(args.out, args.db)
 
     return 2 if report.needs_a_look() else 0
 
