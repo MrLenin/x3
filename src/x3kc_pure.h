@@ -162,10 +162,11 @@ enum x3kc_stamp_step {
                                  * announced an id or Keycloak gave none: the stamp as it came
                                  * goes the way of one for a known handle (handle_account()) */
     X3KC_STAMP_BIND_LOOKED_UP,  /* a handle of that name appeared meanwhile, the stamp
-                                 * announced no id, Keycloak gave one: the caller binds the
-                                 * user if that id is the handle's (or the handle has none:
-                                 * adopted), else ignores the stamp -- a looked-up id never
-                                 * resets a handle */
+                                 * announced no id, Keycloak gave one: the caller lets the
+                                 * stamp go on (handle_account()) only if that id is the
+                                 * handle's; a handle with no id is refused as unlinked, one
+                                 * with another id is left alone -- a looked-up id never binds
+                                 * or resets a handle */
     X3KC_STAMP_OLD,             /* no id announced, a non-zero account timestamp, and still
                                  * no handle: X3's own stamp for a handle it no longer has
                                  * (deleted, perhaps registered again since); never created

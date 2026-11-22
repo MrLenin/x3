@@ -375,7 +375,7 @@ static const struct message_entry msgtab[] = {
     { "NSMSG_RECLAIM_WARN", "%s is a registered nick - you must auth to account %s or change your nick." },
     { "NSMSG_RECLAIM_HOWTO", "To auth to account %s you must use /msg %s@%s AUTH %s <password>" },
     { "NSMSG_RECLAIM_KILL", "Unauthenticated user of nick." },
-    { "NSMSG_REBIND_CLEARED", "Keycloak id binding cleared for account %s; the next login will adopt one." },
+    { "NSMSG_REBIND_CLEARED", "Keycloak id binding cleared for account %s; with Keycloak logins on, nobody can log in to it until it is bound again with REBIND." },
     { "NSMSG_REBIND_SET", "Keycloak id set for account %s." },
     { "NSMSG_REBIND_DETACHED", "%d session(s) logged in under the previous id were detached." },
     { "NSMSG_REBIND_CREDENTIALS", "Removed the account's client certificate fingerprints (%u) and hostmasks (%u), which came with the previous id; hostmasks now: %s." },
@@ -385,7 +385,10 @@ static const struct message_entry msgtab[] = {
     { "NSMSG_IDENTITY_STALE", "Account $b%s$b was announced with the Keycloak id it had before (%s, now %s): login refused." },
     { "NSMSG_IDENTITY_MISMATCH", "Account $b%s$b was announced with a different Keycloak id (%s, stored %s): login refused. REBIND the account if the user was recreated." },
     { "NSMSG_IDENTITY_SUSPENDED", "Account $b%s$b was announced with a different Keycloak id (%s, stored %s): login refused. The account is suspended, so it was not reset." },
+    { "NSMSG_IDENTITY_UNBOUND", "Account $b%s$b is not linked to a Keycloak user: a login as Keycloak user %s was refused. REBIND the account if that user owns it." },
+    { "NSMSG_IDENTITY_HELD", "%u more Keycloak id refusal(s) in the last minute; see the log." },
     { "NSMSG_KC_FAIL", "There was a problem contacting the account server. Please try again later." },
+    { "NSMSG_KC_NOT_LINKED", "Account $b%s$b is not linked to a Keycloak user yet; ask a network operator." },
     { "NSMSG_KC_BUSY", "The account server is busy. Please try again in a moment." },
     { "NSMSG_KC_DISABLED", "That account is disabled." },
     { "NSMSG_KC_NOT_SET_UP", "That account is not fully set up: %s" },
@@ -621,23 +624,24 @@ nickserv_free_cookie(void *data)
     free(cookie);
 }
 
-/* A compact Keycloak id as the ircd sends it: exactly 22 characters of
- * base64url, no padding (nefarious account_id_valid).  The alphabet is
- * spelled out rather than isalnum(), which follows the locale. */
-static int
-handle_kcid_valid(const char *id)
+/* A Keycloak id read from x3.db (kc_id or kc_id_prev), as X3 keeps it: a
+ * compact id in its canonical form (kcid_canonical()), so ids compare
+ * equal exactly when they name one user.  One whose last character had
+ * spare bits set is put right and logged; anything else is kept as
+ * written (it matches no id a login can carry) and logged.  Returns id or
+ * buf. */
+static const char *
+handle_kcid_loaded(const char *handle, const char *id, char buf[23])
 {
-    int i;
-
-    if (!id)
-        return 0;
-    for (i = 0; id[i]; i++) {
-        int c = (unsigned char)id[i];
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
-              || (c >= '0' && c <= '9') || c == '-' || c == '_'))
-            return 0;
+    if (!kcid_canonical(id, buf)) {
+        log_module(NS_LOG, LOG_WARNING, "Account %s: stored Keycloak id \"%s\" is no compact Keycloak id; kept as it is, and no login will match it (REBIND the account).",
+                   handle, id);
+        return id;
     }
-    return i == 22;
+    if (strcmp(buf, id))
+        log_module(NS_LOG, LOG_WARNING, "Account %s: stored Keycloak id %s is not in canonical form; read as %s.",
+                   handle, id, buf);
+    return buf;
 }
 
 /* The ids a handle's binding replaced (hi->kc_id_replaced): newest first,
@@ -662,7 +666,34 @@ handle_kcid_decide(const struct handle_info *hi, const char *id)
 {
     return kcid_decide(hi->kc_id, handle_kcid_was_replaced(hi, id),
                        nickserv_conf.kc_id_reset,
-                       HANDLE_FLAGGED(hi, SUSPENDED) ? 1 : 0, id);
+                       HANDLE_FLAGGED(hi, SUSPENDED) ? 1 : 0,
+                       nickserv_conf.keycloak_enable ? 1 : 0, id);
+}
+
+/* The oper notices for refused ids go through one rate limit (see
+ * kcid_notice_take()): a burst full of refusals gives opers one notice and
+ * then a count per minute.  Each refusal is logged on its own. */
+static struct kcid_notice_limit identity_notice_limit;
+
+static void
+identity_notice_flush(UNUSED_ARG(void *data))
+{
+    unsigned int held = kcid_notice_flush(&identity_notice_limit, now);
+
+    if (held)
+        global_message_args(MESSAGE_RECIPIENT_OPERS, "NSMSG_IDENTITY_HELD", held);
+}
+
+/* 1: send this refusal's notice now; 0: held, and counted for the line
+ * identity_notice_flush() sends at the end of the minute. */
+static int
+identity_notice_allowed(void)
+{
+    if (kcid_notice_take(&identity_notice_limit, now))
+        return 1;
+    if (identity_notice_limit.held == 1)
+        timeq_add(kcid_notice_due(&identity_notice_limit), identity_notice_flush, NULL);
+    return 0;
 }
 
 #ifdef WITH_PROTOCOL_P10
@@ -693,8 +724,9 @@ handle_kcid_refused(const char *who, int burst, const char *account, const char 
                    "%s announced account %s with the Keycloak id it had before%s "
                    "(%s, now %s): bind refused",
                    who, account, burst ? " during a burst" : "", id, now_id);
-        global_message_args(MESSAGE_RECIPIENT_OPERS, "NSMSG_IDENTITY_STALE",
-                            account, id, now_id);
+        if (identity_notice_allowed())
+            global_message_args(MESSAGE_RECIPIENT_OPERS, "NSMSG_IDENTITY_STALE",
+                                account, id, now_id);
         break;
     }
     case KCID_REFUSE_SUSPENDED:
@@ -710,8 +742,9 @@ handle_kcid_refused(const char *who, int burst, const char *account, const char 
                    "(%s, stored %s): bind refused, and the account is "
                    "suspended so keycloak_id_reset does not apply",
                    who, account, burst ? " during a burst" : "", id, hi->kc_id);
-        global_message_args(MESSAGE_RECIPIENT_OPERS, "NSMSG_IDENTITY_SUSPENDED",
-                            account, id, hi->kc_id);
+        if (identity_notice_allowed())
+            global_message_args(MESSAGE_RECIPIENT_OPERS, "NSMSG_IDENTITY_SUSPENDED",
+                                account, id, hi->kc_id);
         break;
     case KCID_REFUSE_MISMATCH:
         /* The default: the login is not talking about this handle.  Log
@@ -722,8 +755,23 @@ handle_kcid_refused(const char *who, int burst, const char *account, const char 
                    "%s announced account %s with a different Keycloak id%s "
                    "(%s, stored %s): bind refused (keycloak_id_reset is off)",
                    who, account, burst ? " during a burst" : "", id, hi->kc_id);
-        global_message_args(MESSAGE_RECIPIENT_OPERS, "NSMSG_IDENTITY_MISMATCH",
-                            account, id, hi->kc_id);
+        if (identity_notice_allowed())
+            global_message_args(MESSAGE_RECIPIENT_OPERS, "NSMSG_IDENTITY_MISMATCH",
+                                account, id, hi->kc_id);
+        break;
+    case KCID_REFUSE_UNBOUND:
+        /* Keycloak mode, no id stored: the binding script found no
+         * Keycloak user for this handle at the switch, or an oper unbound
+         * it (REBIND *).  A Keycloak user of the same name now is no proof
+         * that it is the same account, so nothing is bound by name; an
+         * oper REBINDs the handle if that user owns it. */
+        log_module(MAIN_LOG, LOG_WARNING,
+                   "%s logged in to account %s as Keycloak user %s%s, but the account "
+                   "is not linked to a Keycloak user: refused (an oper binds it with REBIND)",
+                   who, account, id, burst ? " during a burst" : "");
+        if (identity_notice_allowed())
+            global_message_args(MESSAGE_RECIPIENT_OPERS, "NSMSG_IDENTITY_UNBOUND",
+                                account, id);
         break;
     default:
         break;
@@ -784,7 +832,7 @@ handle_kcid_forget_replaced(struct handle_info *hi)
  * checks only the name, so a user renamed in Keycloak gets a second handle
  * -- and an unregister must not delete a Keycloak user another handle
  * still holds.  Kept up to date by handle_kcid_set(), through which every
- * change of a handle's kc_id goes (db load, adopt, auto-create, reset,
+ * change of a handle's kc_id goes (db load, LDAP-mode adopt, auto-create, reset,
  * REBIND), and free_handle_info() (unregister, MERGE, reset, a db load
  * replacing a handle). */
 static dict_t nickserv_kcid_dict;
@@ -2952,8 +3000,9 @@ nickserv_drop_credentials(struct handle_info *hi, unsigned int *sslfps, unsigned
  * from the stored one is refused and reported to opers (handle_account;
  * with keycloak_id_reset on it resets the account instead), so this is
  * for correcting a binding so that the user can log in on their next
- * connection, or clearing one so the next login adopts whatever it
- * carries.  The connection whose login was refused is not bound by this:
+ * connection, or for clearing one (in LDAP or local mode the next login
+ * that announces an id is then adopted; in Keycloak mode a handle with no
+ * id is never bound by a login, only by this command).  The connection whose login was refused is not bound by this:
  * the ircd holds the account on it, so it cannot log in again, and it is
  * nobody to X3 until the user reconnects.
  *
@@ -3023,9 +3072,7 @@ static NICKSERV_FUNC(cmd_rebind)
      * 22-character compact id X3 itself prints (ACCOUNTINFO, the mismatch
      * notices that say to REBIND).  No string is both -- a UUID has 32 hex
      * digits -- so the order does not matter. */
-    if (handle_kcid_valid(argv[2])) {
-        safestrncpy(compact, argv[2], sizeof(compact));
-    } else if (!kcid_from_uuid(argv[2], compact)) {
+    if (!kcid_canonical(argv[2], compact) && !kcid_from_uuid(argv[2], compact)) {
         reply("NSMSG_REBIND_BADID");
         return 0;
     }
@@ -3532,15 +3579,14 @@ loc_auth_by_cert(const char *sslfp, const char *handle)
 }
 
 /* Keycloak accepted the password for lp->handle as the user with id kcid:
- * the handle by name again, the id decision, then loc_auth()'s checks;
- * the id adopted and the email refreshed only when the login goes
- * through.  hi or NULL. */
+ * the handle by name again, the id decision (a handle with no id is
+ * refused: KCID_REFUSE_UNBOUND), then loc_auth()'s checks; the email
+ * refreshed only when the login goes through.  hi or NULL. */
 static struct handle_info *
 loc_auth_kc_accepted(struct loc_pending *lp, const char *kcid, const char *email)
 {
     struct handle_info *hi;
     enum kcid_verdict verdict;
-    int adopt = 0;
 
     /* No handle (any more, or yet): Keycloak has just confirmed the
      * account, so with keycloak_autocreate it is made now, bound to kcid
@@ -3554,20 +3600,16 @@ loc_auth_kc_accepted(struct loc_pending *lp, const char *kcid, const char *email
     switch (verdict) {
     case KCID_PASS:
         break;
-    case KCID_ADOPT:
-        adopt = 1;
-        break;
     case KCID_RESET:
         hi = nickserv_reset_handle(hi, kcid, NULL, LOC_WHO, lp->userhost);
         break;
     default:
+        /* KCID_ADOPT is LDAP or local mode's, never this path's. */
         handle_kcid_refused(LOC_WHO, 0, lp->handle, kcid, hi, verdict);
         return NULL;
     }
     if (!(hi = loc_auth_checks(hi, lp->userhost)))
         return NULL;
-    if (adopt && !hi->kc_id)
-        handle_kcid_set(hi, kcid);
     nickserv_kc_refresh_email(hi, email);
     return hi;
 }
@@ -3789,9 +3831,6 @@ auth_finish(struct userNode *user, struct userNode *bot, const char *handle,
     int used, maxlogins, bad_password;
     int sslfpauth = 0;
     int kc_mode = 0;
-#ifdef WITH_KEYCLOAK
-    int adopt = 0;
-#endif
 
 #ifdef WITH_KEYCLOAK
     /* Keycloak's answer, by the absence of a password rather than by the
@@ -3905,13 +3944,17 @@ auth_finish(struct userNode *user, struct userNode *bot, const char *handle,
             switch (verdict) {
             case KCID_PASS:
                 break;
-            case KCID_ADOPT:            /* once the login goes through */
-                adopt = 1;
-                break;
             case KCID_RESET:
                 hi = nickserv_reset_handle(hi, kcid, user, NULL, NULL);
                 break;
+            case KCID_REFUSE_UNBOUND:
+                /* No id stored: never bound by name (an oper REBINDs). */
+                handle_kcid_refused(user->nick, user->uplink->burst, handle, kcid, hi, verdict);
+                send_message_type(4, user, bot,
+                                  handle_find_message(hi, "NSMSG_KC_NOT_LINKED"), hi->handle);
+                return "UNLINKED";
             default:
+                /* (KCID_ADOPT is LDAP or local mode's, never Keycloak's.) */
                 handle_kcid_refused(user->nick, user->uplink->burst, handle, kcid, hi, verdict);
                 send_message_type(4, user, bot,
                                   handle_find_message(hi, verdict == KCID_REFUSE_SUSPENDED
@@ -3992,11 +4035,8 @@ auth_finish(struct userNode *user, struct userNode *bot, const char *handle,
     }
 
 #ifdef WITH_KEYCLOAK
-    if (kc_mode) {
-        if (adopt && !hi->kc_id)
-            handle_kcid_set(hi, kcid);
+    if (kc_mode)
         nickserv_kc_refresh_email(hi, email);
-    }
 #endif
     set_user_handle_info(user, hi, 1);
     /* Not in Keycloak mode: email and password are Keycloak's there, and
@@ -6693,6 +6733,7 @@ nickserv_db_read_handle(char *handle, dict_t obj)
     dict_t subdb;
     char *setter, *note;
     time_t date;
+    char kcid_buf[23];
 
     str = database_get_data(obj, KEY_ID, RECDB_QSTRING);
     id = str ? strtoul(str, NULL, 0) : 0;
@@ -6739,7 +6780,7 @@ nickserv_db_read_handle(char *handle, dict_t obj)
         hi->infoline = strdup(str);
     str = database_get_data(obj, KEY_KC_ID, RECDB_QSTRING);
     if (str)
-        handle_kcid_set(hi, str);
+        handle_kcid_set(hi, handle_kcid_loaded(handle, str, kcid_buf));
     /* The replaced ids: a list, newest first; a record written by a
      * single-id X3 holds one string under the same key. */
     slist = database_get_data(obj, KEY_KC_ID_PREV, RECDB_STRING_LIST);
@@ -6749,9 +6790,9 @@ nickserv_db_read_handle(char *handle, dict_t obj)
          * wrote: the oldest beyond this build's room are dropped, and are
          * gone from the next write). */
         for (ii = slist->used; ii > 0; ii--)
-            handle_kcid_remember(hi, strdup(slist->list[ii - 1]));
+            handle_kcid_remember(hi, strdup(handle_kcid_loaded(handle, slist->list[ii - 1], kcid_buf)));
     } else if ((str = database_get_data(obj, KEY_KC_ID_PREV, RECDB_QSTRING)))
-        handle_kcid_remember(hi, strdup(str));
+        handle_kcid_remember(hi, strdup(handle_kcid_loaded(handle, str, kcid_buf)));
     str = database_get_data(obj, KEY_REGISTER_ON, RECDB_QSTRING);
     hi->registered = str ? (time_t)strtoul(str, NULL, 0) : now;
     str = database_get_data(obj, KEY_LAST_SEEN, RECDB_QSTRING);
@@ -7671,14 +7712,19 @@ stamp_lookup_done(enum x3kc_result res, const char *kcid, const char *email, voi
          * itself by name is never put into the stamp: it proves nothing
          * about the session that was stamped.
          *
-         * BIND_LOOKED_UP (no id announced, Keycloak gave one): a handle
-         * bound to another id is not touched (logged); with none stored,
-         * the looked-up id is stored only once handle_account() has bound
-         * the user to this very handle. */
+         * BIND_LOOKED_UP (no id announced, Keycloak gave one): only a
+         * handle bound to that very id goes on; one bound to another id is
+         * not touched (logged), and one with no id is refused as any login
+         * for an unlinked handle is (KCID_REFUSE_UNBOUND: logged, opers
+         * told, the user stays unbound). */
         if (step == X3KC_STAMP_BIND_LOOKED_UP) {
             enum kcid_verdict verdict = handle_kcid_decide(hi, kcid);
 
-            if (verdict != KCID_PASS && verdict != KCID_ADOPT) {
+            if (verdict == KCID_REFUSE_UNBOUND) {
+                handle_kcid_refused(user->nick, user->uplink->burst, sp->account, kcid, hi, verdict);
+                break;
+            }
+            if (verdict != KCID_PASS) {
                 log_module(MAIN_LOG, LOG_WARNING, "%s was stamped with account %s (no Keycloak id given); Keycloak's user of that name, looked up by X3, has id %s, which handle %s is not bound to (it has %s); not bound.",
                            user->nick, sp->account, kcid, hi->handle, hi->kc_id ? hi->kc_id : "none, and that id was replaced");
                 break;
@@ -7691,11 +7737,6 @@ stamp_lookup_done(enum x3kc_result res, const char *kcid, const char *email, voi
         else
             safestrncpy(stamp, sp->account, sizeof(stamp));
         handle_account(user, stamp);
-        /* Looked up again: handle_account() may have done anything. */
-        if (step == X3KC_STAMP_BIND_LOOKED_UP && !user->dead && user->handle_info
-            && user->handle_info == dict_find(nickserv_handle_dict, sp->account, NULL)
-            && !user->handle_info->kc_id)
-            handle_kcid_set(user->handle_info, kcid);
         break;
     case X3KC_STAMP_CREATE:
         if ((hi = nickserv_kc_autocreate(sp->account, kcid, email, user, NULL, user->nick, NULL)))
@@ -7887,12 +7928,11 @@ handle_account(struct userNode *user, const char *stamp)
     if(colon && colon[1])
     {
         /* Second colon, if any, begins the Keycloak id: account:ts:id.
-         * One that is not a compact id is no id at all. */
+         * One that is not a compact id is no id at all; one is taken in
+         * its canonical form (kcid_canonical()). */
         colon2 = strchr(colon + 1, ':');
         if (colon2 && colon2[1]) {
-            if (handle_kcid_valid(colon2 + 1))
-                safestrncpy(wire_id, colon2 + 1, sizeof(wire_id));
-            else
+            if (!kcid_canonical(colon2 + 1, wire_id))
                 log_module(MAIN_LOG, LOG_DEBUG, "%s: malformed Keycloak id in "
                            "account stamp %s; taken as no id", user->nick, stamp);
         }
@@ -7909,14 +7949,16 @@ handle_account(struct userNode *user, const char *stamp)
      * check is skipped for it (the fresh record is not suspended, and the
      * autocreate does not apply to a handle that exists).  An id equal to
      * the stored one skips the timestamp check too (see there).  No id on
-     * the wire, or none stored yet, checks nothing here (fail open; an id
-     * is adopted once the login goes through). */
+     * the wire checks nothing here (fail open).  None stored: LDAP and
+     * local mode adopt the announced id once the login goes through;
+     * Keycloak mode refuses (KCID_REFUSE_UNBOUND), as for every login: the
+     * handle is linked by REBIND, never by a namesake's id. */
     if (hi && wire_id[0]) {
         enum kcid_verdict verdict = handle_kcid_decide(hi, wire_id);
 
         switch (verdict) {
         case KCID_PASS:
-        case KCID_ADOPT:          /* adopted below, once the login goes through */
+        case KCID_ADOPT:          /* LDAP or local mode: adopted below, once the login goes through */
             break;
         case KCID_RESET:
             hi = nickserv_reset_handle(hi, wire_id, user, NULL, NULL);
@@ -8015,8 +8057,9 @@ handle_account(struct userNode *user, const char *stamp)
             return;
         }
 #ifdef WITH_PROTOCOL_P10
-        /* Adopt the announced id only now that the login goes through: on
-         * first use, or for a handle the LDAP autocreate made just now.  A
+        /* LDAP or local mode (Keycloak mode refused this above): adopt the
+         * announced id only now that the login goes through -- on first
+         * use, or for a handle the LDAP autocreate made just now.  A
          * refused login (timestamp, suspension) must not bind the handle. */
         if (!hi->kc_id && wire_id[0])
             handle_kcid_set(hi, wire_id);
@@ -8670,6 +8713,9 @@ nickserv_db_cleanup(UNUSED_ARG(void* extra))
     stamp_quiet[STAMP_UNANSWERED] = stamp_quiet[STAMP_OLD] = 0;
 #endif
 #endif
+    timeq_del(0, identity_notice_flush, NULL, TIMEQ_IGNORE_WHEN);
+    timeq_del(0, nickserv_sasl_announce, NULL, TIMEQ_IGNORE_WHEN);
+    nickserv_sasl_announce_armed = 0;
     unreg_del_user_func(nickserv_remove_user, NULL);
     unreg_sasl_input_func(handle_sasl_input, NULL);
     userList_clean(&curr_helpers);

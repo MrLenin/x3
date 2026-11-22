@@ -394,39 +394,122 @@ test_stamp_step(void)
 static void
 test_kcid_decide(void)
 {
-    const char *A = "a6e4EJ2tEdGAtADAT9QwyA", *B = "BBBBBBBBBBBBBBBBBBBBBB";
+    const char *A = "a6e4EJ2tEdGAtADAT9QwyA", *B = "BBBBBBBBBBBBBBBBBBBBBA";
+    int kc;
 
-    /* equal: passes, whatever the other inputs */
-    assert(kcid_decide(A, 0, 0, 0, A) == KCID_PASS);
-    assert(kcid_decide(A, 0, 1, 1, A) == KCID_PASS);
-    /* none stored: adopted */
-    assert(kcid_decide(NULL, 0, 0, 0, A) == KCID_ADOPT);
-    assert(kcid_decide(NULL, 0, 1, 1, A) == KCID_ADOPT);
-    /* an id the handle's binding replaced: refused, stored or not (after
-     * REBIND * nothing is stored, and it must not be re-adopted) */
-    assert(kcid_decide(B, 1, 0, 0, A) == KCID_REFUSE_STALE);
-    assert(kcid_decide(B, 1, 1, 0, A) == KCID_REFUSE_STALE);
-    assert(kcid_decide(NULL, 1, 0, 0, A) == KCID_REFUSE_STALE);
-    assert(kcid_decide(NULL, 1, 1, 1, A) == KCID_REFUSE_STALE);
-    /* different: by default refused */
-    assert(kcid_decide(B, 0, 0, 0, A) == KCID_REFUSE_MISMATCH);
-    assert(kcid_decide(B, 0, 0, 1, A) == KCID_REFUSE_MISMATCH);
-    /* different with keycloak_id_reset: reset, unless suspended */
-    assert(kcid_decide(B, 0, 1, 0, A) == KCID_RESET);
-    assert(kcid_decide(B, 0, 1, 1, A) == KCID_REFUSE_SUSPENDED);
+    /* Both modes alike, except for a handle with no id stored. */
+    for (kc = 0; kc <= 1; kc++) {
+        /* equal: passes, whatever the other inputs */
+        assert(kcid_decide(A, 0, 0, 0, kc, A) == KCID_PASS);
+        assert(kcid_decide(A, 0, 1, 1, kc, A) == KCID_PASS);
+        /* an id the handle's binding replaced: refused, stored or not
+         * (after REBIND * nothing is stored, and it must not be bound
+         * again) */
+        assert(kcid_decide(B, 1, 0, 0, kc, A) == KCID_REFUSE_STALE);
+        assert(kcid_decide(B, 1, 1, 0, kc, A) == KCID_REFUSE_STALE);
+        assert(kcid_decide(NULL, 1, 0, 0, kc, A) == KCID_REFUSE_STALE);
+        assert(kcid_decide(NULL, 1, 1, 1, kc, A) == KCID_REFUSE_STALE);
+        /* different: by default refused */
+        assert(kcid_decide(B, 0, 0, 0, kc, A) == KCID_REFUSE_MISMATCH);
+        assert(kcid_decide(B, 0, 0, 1, kc, A) == KCID_REFUSE_MISMATCH);
+        /* different with keycloak_id_reset: reset, unless suspended */
+        assert(kcid_decide(B, 0, 1, 0, kc, A) == KCID_RESET);
+        assert(kcid_decide(B, 0, 1, 1, kc, A) == KCID_REFUSE_SUSPENDED);
+    }
+    /* none stored, LDAP or local mode (an announced id): adopted, as on
+     * master */
+    assert(kcid_decide(NULL, 0, 0, 0, 0, A) == KCID_ADOPT);
+    assert(kcid_decide(NULL, 0, 1, 1, 0, A) == KCID_ADOPT);
+    /* none stored, Keycloak mode: refused -- the binding script bound
+     * every handle it could at the switch, and an oper binds the rest
+     * with REBIND */
+    assert(kcid_decide(NULL, 0, 0, 0, 1, A) == KCID_REFUSE_UNBOUND);
+    assert(kcid_decide(NULL, 0, 1, 0, 1, A) == KCID_REFUSE_UNBOUND);
+    assert(kcid_decide(NULL, 0, 1, 1, 1, A) == KCID_REFUSE_UNBOUND);
 }
 
-int main(void)
+/* The compact form: 22 characters carry 132 bits, the UUID 128, so the
+ * last character's low 4 bits are always 0 in the form the ircd and
+ * kcid_from_uuid() write.  The decoder refuses any other last character;
+ * kcid_canonical() is the one place a non-zero tail is put right. */
+static void
+test_kcid_forms(void)
 {
     char c[23], u[37];
+
     assert(kcid_from_uuid("6ba7b810-9dad-11d1-80b4-00c04fd430c8", c) == 1);
     assert(strcmp(c, "a6e4EJ2tEdGAtADAT9QwyA") == 0);
     assert(kcid_to_uuid("a6e4EJ2tEdGAtADAT9QwyA", u) == 1);
     assert(strcmp(u, "6ba7b810-9dad-11d1-80b4-00c04fd430c8") == 0);
     assert(kcid_to_uuid("a6e4EJ2tEdGAtADAT9Qwy", u) == 0);     /* 21 chars */
+    assert(kcid_to_uuid("a6e4EJ2tEdGAtADAT9QwyAA", u) == 0);   /* 23 chars */
     assert(kcid_to_uuid("a6e4EJ2tEdGAtADAT9Qwy!", u) == 0);    /* bad char */
+    assert(kcid_to_uuid("", u) == 0);
     assert(kcid_to_uuid(NULL, u) == 0);
+    /* the spare bits: B (1), P (15) and _ (63) set some; Q (16), g (32)
+     * and w (48) do not */
+    assert(kcid_to_uuid("a6e4EJ2tEdGAtADAT9QwyB", u) == 0);
+    assert(kcid_to_uuid("a6e4EJ2tEdGAtADAT9QwyP", u) == 0);
+    assert(kcid_to_uuid("a6e4EJ2tEdGAtADAT9Qwy_", u) == 0);
+    assert(kcid_to_uuid("a6e4EJ2tEdGAtADAT9QwyQ", u) == 1);
+    assert(strcmp(u, "6ba7b810-9dad-11d1-80b4-00c04fd430c9") == 0);
+    assert(kcid_to_uuid("a6e4EJ2tEdGAtADAT9Qwyw", u) == 1);
+    assert(strcmp(u, "6ba7b810-9dad-11d1-80b4-00c04fd430cb") == 0);
+    /* the encoder: either case, dashes or none, one UUID, one form */
+    assert(kcid_from_uuid("6BA7B810-9DAD-11D1-80B4-00C04FD430C8", c) == 1);
+    assert(strcmp(c, "a6e4EJ2tEdGAtADAT9QwyA") == 0);
+    assert(kcid_from_uuid("6ba7b8109dad11d180b400c04fd430c8", c) == 1);
+    assert(strcmp(c, "a6e4EJ2tEdGAtADAT9QwyA") == 0);
+    assert(kcid_from_uuid("6ba7b810-9dad-11d1-80b4-00c04fd430c8a", c) == 0);
+    assert(kcid_from_uuid("6ba7b810-9dad-11d1-80b4-00c04fd430c", c) == 0);
+    assert(kcid_from_uuid("6ba7b810-9dad-11d1-80b4-00c04fd430cg", c) == 0);
+    assert(kcid_from_uuid(NULL, c) == 0);
+    /* a second vector, all bits set, round trip */
+    assert(kcid_from_uuid("ffffffff-ffff-ffff-ffff-ffffffffffff", c) == 1);
+    assert(strcmp(c, "_____________________w") == 0);
+    assert(kcid_to_uuid(c, u) == 1);
+    assert(strcmp(u, "ffffffff-ffff-ffff-ffff-ffffffffffff") == 0);
+    /* canonical: a non-zero tail is cleared, a canonical id is kept,
+     * anything that is no compact id is refused */
+    assert(kcid_canonical("a6e4EJ2tEdGAtADAT9QwyB", c) == 1);
+    assert(strcmp(c, "a6e4EJ2tEdGAtADAT9QwyA") == 0);
+    assert(kcid_canonical("a6e4EJ2tEdGAtADAT9Qwy_", c) == 1);
+    assert(strcmp(c, "a6e4EJ2tEdGAtADAT9Qwyw") == 0);
+    assert(kcid_canonical("a6e4EJ2tEdGAtADAT9QwyA", c) == 1);
+    assert(strcmp(c, "a6e4EJ2tEdGAtADAT9QwyA") == 0);
+    assert(kcid_canonical("a6e4EJ2tEdGAtADAT9Qwy", c) == 0);
+    assert(kcid_canonical("a6e4EJ2tEdGAtADAT9Qwy!", c) == 0);
+    assert(kcid_canonical("6ba7b810-9dad-11d1-80b4-00c04fd430c8", c) == 0);
+    assert(kcid_canonical(NULL, c) == 0);
+}
+
+/* The oper notices for refused ids: the first at once, then the ones that
+ * follow within the minute are held and counted, and the count goes out
+ * when the minute is over; a quiet minute starts afresh. */
+static void
+test_kcid_notice_limit(void)
+{
+    struct kcid_notice_limit lim = { 0, 0 };
+
+    assert(kcid_notice_take(&lim, 1000) == 1);          /* the first: sent */
+    assert(kcid_notice_take(&lim, 1001) == 0);          /* held */
+    assert(kcid_notice_take(&lim, 1059) == 0);          /* held */
+    assert(kcid_notice_due(&lim) == 1060);              /* when the count goes */
+    assert(kcid_notice_flush(&lim, 1060) == 2);         /* two held */
+    assert(kcid_notice_due(&lim) == 0);                 /* nothing left */
+    /* the flush opened a new minute: still held */
+    assert(kcid_notice_take(&lim, 1061) == 0);
+    assert(kcid_notice_flush(&lim, 1120) == 1);
+    /* a minute with nothing held: the next one goes out at once */
+    assert(kcid_notice_take(&lim, 1300) == 1);
+    assert(kcid_notice_due(&lim) == 0);                 /* nothing held: no flush due */
+}
+
+int main(void)
+{
+    test_kcid_forms();
     test_kcid_decide();
+    test_kcid_notice_limit();
 #ifdef WITH_KEYCLOAK
     test_seam();
     test_stamp_step();
