@@ -403,7 +403,12 @@ static const struct message_entry msgtab[] = {
     { "NSMSG_KC_LEVEL_PENDING", "Updating the account server for $b%s$b..." },
     { "NSMSG_KC_LEVEL_SET", "OpServ level of $b%s$b is now %u." },
     { "NSMSG_KC_LEVEL_IN_PROGRESS", "A level change for $b%s$b is already in progress; try again once it has finished." },
+    { "NSMSG_KC_LEVEL_IN_PROGRESS_SHARED", "A level change for the Keycloak user of $b%s$b (via $b%s$b) is already in progress." },
+    { "NSMSG_KC_LEVEL_STILL_FINISHING", "An earlier level change for $b%s$b is still being finished by the account server; try again in a moment." },
+    { "NSMSG_KC_LEVEL_UNCONFIRMED", "The account server did not confirm the level change for $b%s$b; it may be partly made there. Repeat the command, or set the old level again." },
+    { "NSMSG_KC_LEVEL_REJECTED", "The account server refused the level change for $b%s$b; check the account and its Keycloak binding (REBIND)." },
     { "NSMSG_KC_LEVEL_GONE", "Account $b%s$b was removed or rebound while the account server was being updated; no OpServ level was set in X3." },
+    { "NSMSG_KC_UNBOUND_SAME", "Account $b%s$b is not bound to a Keycloak user, and its level is already %u; nothing was changed." },
     { "NSMSG_REBIND_SHARED", "Keycloak id %s is also bound to account $b%s$b: unregistering either account keeps the Keycloak user while both hold it." },
     { "NSMSG_KC_RENAME_REFUSED", "Accounts cannot be renamed while X3 uses Keycloak." },
     { "NSMSG_KC_UNREGISTER_OFF", "Accounts are removed by network staff, not with this command." },
@@ -1128,6 +1133,21 @@ kc_level_in_flight(const struct handle_info *hi, const char *kckey)
     return NULL;
 }
 
+/* The oper's reply for a level change Keycloak did not make. */
+static const char *
+kc_level_failure_reply(enum x3kc_result res)
+{
+    switch (res) {
+    case X3KC_BUSY:             /* nothing was sent */
+        return "NSMSG_KC_BUSY";
+    case X3KC_REJECTED:         /* nothing was written (x3kc_set_oper()) */
+    case X3KC_NOT_FOUND:
+        return "NSMSG_KC_LEVEL_REJECTED";
+    default:                    /* no answer, or a failure after a write */
+        return "NSMSG_KC_LEVEL_UNCONFIRMED";
+    }
+}
+
 static void
 kc_level_done(enum x3kc_result res, void *data)
 {
@@ -1149,6 +1169,9 @@ kc_level_done(enum x3kc_result res, void *data)
                 log_module(NS_LOG, LOG_INFO, "Account %s setting oper level for account %s to %d (from %d).",
                            lp->oper, hi->handle, lp->level, hi->opserv_level);
                 hi->opserv_level = lp->level;
+            } else {
+                log_module(NS_LOG, LOG_INFO, "Account %s re-synced oper level %u of account %s with Keycloak user %s (unchanged in X3).",
+                           lp->oper, lp->level, hi->handle, lp->kcid);
             }
             if (lp->asker)
                 send_message(lp->asker, bot, "NSMSG_KC_LEVEL_SET", hi->handle, lp->level);
@@ -1159,19 +1182,37 @@ kc_level_done(enum x3kc_result res, void *data)
                 send_message(lp->asker, bot, "NSMSG_KC_LEVEL_GONE", lp->handle);
         }
     } else {
-        /* The group part may have been made and the attribute part not
-         * (the seam cannot undo it); a repeat of the change makes both. */
-        log_module(NS_LOG, LOG_WARNING, "Account %s setting oper level for account %s to %u: Keycloak did not confirm it (result %d), so the level in X3 is unchanged; Keycloak user %s may be partly changed until the change is repeated.",
-                   lp->oper, lp->handle, lp->level, (int)res, lp->kcid);
-        if (lp->asker)
-            send_message(lp->asker, bot, res == X3KC_BUSY ? "NSMSG_KC_BUSY" : "NSMSG_KC_FAIL");
+        if (res == X3KC_BUSY)
+            log_module(NS_LOG, LOG_INFO, "Account %s setting oper level for account %s to %u: the account server was busy; nothing was sent, nothing changed.",
+                       lp->oper, lp->handle, lp->level);
+        else if (res == X3KC_REJECTED || res == X3KC_NOT_FOUND)
+            log_module(NS_LOG, LOG_WARNING, "Account %s setting oper level for account %s to %u: Keycloak refused it (result %d; a missing group or user, or a bad id) before anything was written; nothing changed. Check Keycloak user %s and the account's binding.",
+                       lp->oper, lp->handle, lp->level, (int)res, lp->kcid);
+        else
+            /* With the seam's order a promotion adds the group last and a
+             * demotion removes it first, so a partial change never leaves
+             * the group ahead of X3; the attribute may be. */
+            log_module(NS_LOG, LOG_WARNING, "Account %s setting oper level for account %s to %u: Keycloak did not confirm it (result %d), so the level in X3 is unchanged; Keycloak user %s may be partly changed until the change is repeated or the old level set again.",
+                       lp->oper, lp->handle, lp->level, (int)res, lp->kcid);
+        if (lp->asker) {
+            const char *reply = kc_level_failure_reply(res);
+
+            if (res == X3KC_BUSY)
+                send_message(lp->asker, bot, reply);
+            else
+                send_message(lp->asker, bot, reply, lp->handle);
+        }
     }
     kc_level_free(lp);
 }
 
 /* Starts the Keycloak side of a level change of a bound handle and tells
- * the oper; X3's level is set by kc_level_done() on Keycloak's OK. */
-static void
+ * the oper; X3's level is set by kc_level_done() on Keycloak's OK.
+ * Returns 1 if the change was started (the seam may have answered it
+ * already, BUSY or a failure: the command was still given), 0 if it was
+ * refused here (one in flight for the handle or its Keycloak user, or out
+ * of memory).  Either way the oper has been told. */
+static int
 kc_level_begin(struct userNode *user, struct userNode *bot, struct handle_info *target, unsigned int new_level)
 {
     struct kc_level_pending *lp;
@@ -1179,8 +1220,18 @@ kc_level_begin(struct userNode *user, struct userNode *bot, struct handle_info *
 
     kcid_index_key(target->kc_id, key);
     if ((lp = kc_level_in_flight(target, key))) {
-        send_message(user, bot, "NSMSG_KC_LEVEL_IN_PROGRESS", lp->handle);
-        return;
+        if (!irccasecmp(lp->handle, target->handle))
+            send_message(user, bot, "NSMSG_KC_LEVEL_IN_PROGRESS", lp->handle);
+        else
+            send_message(user, bot, "NSMSG_KC_LEVEL_IN_PROGRESS_SHARED", target->handle, lp->handle);
+        return 0;
+    }
+    /* The previous change for this Keycloak user was answered (at its
+     * deadline) but kc still holds its request: the seam would answer
+     * BUSY; say why. */
+    if (x3kc_oper_in_flight(target->kc_id)) {
+        send_message(user, bot, "NSMSG_KC_LEVEL_STILL_FINISHING", target->handle);
+        return 0;
     }
     if (!(lp = calloc(1, sizeof(*lp))) || !(lp->handle = strdup(target->handle))
         || !(lp->oper = strdup(user->handle_info->handle))) {
@@ -1189,7 +1240,7 @@ kc_level_begin(struct userNode *user, struct userNode *bot, struct handle_info *
         log_module(NS_LOG, LOG_ERROR, "Account %s setting oper level for account %s: out of memory; nothing changed.",
                    user->handle_info->handle, target->handle);
         send_message(user, bot, "NSMSG_KC_FAIL");
-        return;
+        return 0;
     }
     lp->asker = user;
     lp->bot = bot;
@@ -1204,6 +1255,7 @@ kc_level_begin(struct userNode *user, struct userNode *bot, struct handle_info *
     /* The answer may come before this returns (busy, Keycloak off). */
     x3kc_set_oper(lp->kcid, new_level > nickserv_conf.keycloak_oper_group_level, new_level,
                   kc_level_done, lp);
+    return 1;
 }
 #endif /* WITH_KEYCLOAK */
 
@@ -5323,13 +5375,15 @@ static OPTION_FUNC(opt_karma)
     return 1;
 }
 
-/* Called from opserv from cmd_access, and from opt_level.  Returns 1 if
- * the level changed now.  *deferred (when deferred is not NULL) is set to
- * 1 when this has given the oper the outcome itself -- a Keycloak-mode
- * change of a bound handle, which is started here, reported and applied
- * when Keycloak answers (returning 0), or refused because one is in
- * flight -- so the caller adds no level line (it would show the old
- * level). */
+/* Called from opserv from cmd_access, and from opt_level (OSET, SEARCH
+ * SET).  Returns 1 if the level changed now, or -- Keycloak mode, a bound
+ * handle -- if the change was started in Keycloak (the level changes when
+ * Keycloak confirms it): either way the command was carried out and its
+ * caller's return makes modcmd audit it.  0 for a refusal.  *deferred
+ * (when deferred is not NULL) is set to 1 when this has given the oper the
+ * outcome itself -- a Keycloak change started here (reported when Keycloak
+ * answers), or refused because one is in flight -- so the caller adds no
+ * level line (it would show the old level). */
 int
 oper_try_set_access(struct userNode *user, struct userNode *bot, struct handle_info *target, unsigned int new_level, int *deferred) {
     if (deferred)
@@ -5360,12 +5414,14 @@ oper_try_set_access(struct userNode *user, struct userNode *bot, struct handle_i
     if (nickserv_conf.keycloak_enable && nickserv_conf.keycloak_writeback
         && (*nickserv_conf.keycloak_oper_group || *nickserv_conf.keycloak_field_oslevel)) {
         if (target->kc_id) {
-            kc_level_begin(user, bot, target, new_level);
             if (deferred)
                 *deferred = 1;
-            return 0;
+            return kc_level_begin(user, bot, target, new_level);
         }
-        send_message(user, bot, "NSMSG_KC_UNBOUND", target->handle);
+        if (target->opserv_level == new_level)
+            send_message(user, bot, "NSMSG_KC_UNBOUND_SAME", target->handle, new_level);
+        else
+            send_message(user, bot, "NSMSG_KC_UNBOUND", target->handle);
     }
 #endif
 #ifdef WITH_LDAP
