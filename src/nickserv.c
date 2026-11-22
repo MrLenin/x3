@@ -3002,9 +3002,10 @@ nickserv_drop_credentials(struct handle_info *hi, unsigned int *sslfps, unsigned
  * for correcting a binding so that the user can log in on their next
  * connection, or for clearing one (in LDAP or local mode the next login
  * that announces an id is then adopted; in Keycloak mode a handle with no
- * id is never bound by a login, only by this command).  The connection whose login was refused is not bound by this:
- * the ircd holds the account on it, so it cannot log in again, and it is
- * nobody to X3 until the user reconnects.
+ * id is never bound by a login, only by this command).  The connection
+ * whose login was refused is not bound by this: the ircd holds the
+ * account on it, so it cannot log in again, and it is nobody to X3 until
+ * the user reconnects.
  *
  * Setting an id other than the stored one, or clearing a stored one (*),
  * detaches the sessions logged in at the time and remembers the id as a
