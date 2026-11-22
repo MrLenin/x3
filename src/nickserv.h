@@ -233,6 +233,13 @@ struct nickserv_config {
 #endif
     unsigned int keycloak_enable;
 #ifdef WITH_KEYCLOAK
+    /* keycloak_enable is on, but a rehash refused the Keycloak settings:
+     * Keycloak is not configured, every Keycloak call answers unreachable,
+     * and LDAP stays off, until a rehash brings a configuration X3
+     * accepts.  (At start-up a refusal exits instead.) */
+    unsigned int keycloak_refused;
+    /* The strings below are X3's own copies (a rehash that finds no
+     * nickserv block leaves them as they were). */
     const char *keycloak_url;
     const char *keycloak_realm;
     const char *keycloak_client_id;
@@ -248,7 +255,7 @@ struct nickserv_config {
     const char *keycloak_oper_group;
     unsigned int keycloak_oper_group_level;
     const char *keycloak_field_oslevel;
-    unsigned int keycloak_timeout;      /* milliseconds */
+    unsigned int keycloak_timeout;      /* milliseconds, KEYCLOAK_TIMEOUT_MIN..MAX */
     unsigned int keycloak_max_pending;
 #endif
     /* Announce the SASL mechanism list on the network (any backend). */

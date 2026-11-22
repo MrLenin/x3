@@ -7101,6 +7101,28 @@ nickserv_sasl_server_link(UNUSED_ARG(struct server *server), UNUSED_ARG(void *ex
     return 0;
 }
 
+#ifdef WITH_KEYCLOAK
+/* keycloak_timeout's range, in milliseconds. */
+#define KEYCLOAK_TIMEOUT_MIN 500
+#define KEYCLOAK_TIMEOUT_MAX 60000
+
+/* Sets *field to X3's own copy of the nickserv block's string key ("" when
+ * absent), freeing the copy it held.  The conf's strings are freed by the
+ * next rehash, and one that finds no nickserv block returns before this
+ * runs: a copy never dangles. */
+static void
+nickserv_kc_conf_string(const char **field, dict_t conf_node, const char *key)
+{
+    const char *str = database_get_data(conf_node, key, RECDB_QSTRING);
+    char *copy = strdup(str ? str : "");
+
+    if (!copy)
+        return;                 /* the old copy stays */
+    free((char *)*field);
+    *field = copy;
+}
+#endif
+
 static void
 nickserv_conf_read(void)
 {
@@ -7110,6 +7132,9 @@ nickserv_conf_read(void)
     dict_iterator_t it;
     struct string_list *strlist;
     unsigned int was_announcing = nickserv_conf.sasl_announce;
+    /* The account backend before this read (a refused rehash keeps LDAP
+     * from being turned on by it). */
+    unsigned int was_ldap = nickserv_conf.ldap_enable;
 
     if (!(conf_node = conf_get_data(NICKSERV_CONF_NAME, RECDB_OBJECT))) {
 	log_module(NS_LOG, LOG_ERROR, "config node `%s' is missing or has wrong type.", NICKSERV_CONF_NAME);
@@ -7389,33 +7414,31 @@ nickserv_conf_read(void)
 
 #endif
 
-    /* Keycloak.  Every refusal below exits, at start-up and on a rehash
-     * alike, as the "LDAP not compiled in" case above does. */
+    /* Keycloak.  A refusal below exits at start-up.  On a rehash it is
+     * logged and X3 keeps running: Keycloak logins answer that the account
+     * server cannot be reached (keycloak_refused) until a rehash brings
+     * settings X3 accepts, and LDAP is not turned on in their place. */
     str = database_get_data(conf_node, KEY_KEYCLOAK_ENABLE, RECDB_QSTRING);
     nickserv_conf.keycloak_enable = str ? strtoul(str, NULL, 0) : 0;
+    (void)was_ldap;
 
 #ifndef WITH_KEYCLOAK
     if (nickserv_conf.keycloak_enable) {
         log_module(MAIN_LOG, LOG_ERROR, "keycloak_enable is on in config, but Keycloak support is not compiled in (configure --with-keycloak)!");
-        exit(2);
+        if (!read_before)
+            exit(2);
+        /* This build has no Keycloak logins to answer "unreachable": the
+         * account backend stays what it was before the rehash. */
+        nickserv_conf.keycloak_enable = 0;
+        nickserv_conf.ldap_enable = was_ldap;
+        log_module(MAIN_LOG, LOG_ERROR, "Rehash: keycloak_enable ignored; account logins stay as they were (ldap_enable %u) until the configuration is fixed.",
+                   nickserv_conf.ldap_enable);
     }
 #else
-    if (nickserv_conf.keycloak_enable && nickserv_conf.ldap_enable) {
-        log_module(MAIN_LOG, LOG_ERROR, "keycloak_enable and ldap_enable are both on in config; turn one of them off!");
-        exit(2);
-    }
-
-    str = database_get_data(conf_node, KEY_KEYCLOAK_URL, RECDB_QSTRING);
-    nickserv_conf.keycloak_url = str ? str : "";
-
-    str = database_get_data(conf_node, KEY_KEYCLOAK_REALM, RECDB_QSTRING);
-    nickserv_conf.keycloak_realm = str ? str : "";
-
-    str = database_get_data(conf_node, KEY_KEYCLOAK_CLIENT_ID, RECDB_QSTRING);
-    nickserv_conf.keycloak_client_id = str ? str : "";
-
-    str = database_get_data(conf_node, KEY_KEYCLOAK_CLIENT_SECRET, RECDB_QSTRING);
-    nickserv_conf.keycloak_client_secret = str ? str : "";
+    nickserv_kc_conf_string(&nickserv_conf.keycloak_url, conf_node, KEY_KEYCLOAK_URL);
+    nickserv_kc_conf_string(&nickserv_conf.keycloak_realm, conf_node, KEY_KEYCLOAK_REALM);
+    nickserv_kc_conf_string(&nickserv_conf.keycloak_client_id, conf_node, KEY_KEYCLOAK_CLIENT_ID);
+    nickserv_kc_conf_string(&nickserv_conf.keycloak_client_secret, conf_node, KEY_KEYCLOAK_CLIENT_SECRET);
 
     str = database_get_data(conf_node, KEY_KEYCLOAK_AUTOCREATE, RECDB_QSTRING);
     nickserv_conf.keycloak_autocreate = str ? strtoul(str, NULL, 0) : 0;
@@ -7423,20 +7446,14 @@ nickserv_conf_read(void)
     str = database_get_data(conf_node, KEY_KEYCLOAK_WRITEBACK, RECDB_QSTRING);
     nickserv_conf.keycloak_writeback = str ? strtoul(str, NULL, 0) : 0;
 
-    str = database_get_data(conf_node, KEY_KEYCLOAK_ACCOUNT_URL, RECDB_QSTRING);
-    nickserv_conf.keycloak_account_url = str ? str : "";
-
-    str = database_get_data(conf_node, KEY_KEYCLOAK_REGISTER_URL, RECDB_QSTRING);
-    nickserv_conf.keycloak_register_url = str ? str : "";
-
-    str = database_get_data(conf_node, KEY_KEYCLOAK_OPER_GROUP, RECDB_QSTRING);
-    nickserv_conf.keycloak_oper_group = str ? str : "";
+    nickserv_kc_conf_string(&nickserv_conf.keycloak_account_url, conf_node, KEY_KEYCLOAK_ACCOUNT_URL);
+    nickserv_kc_conf_string(&nickserv_conf.keycloak_register_url, conf_node, KEY_KEYCLOAK_REGISTER_URL);
+    nickserv_kc_conf_string(&nickserv_conf.keycloak_oper_group, conf_node, KEY_KEYCLOAK_OPER_GROUP);
 
     str = database_get_data(conf_node, KEY_KEYCLOAK_OPER_GROUP_LEVEL, RECDB_QSTRING);
     nickserv_conf.keycloak_oper_group_level = str ? strtoul(str, NULL, 0) : 99;
 
-    str = database_get_data(conf_node, KEY_KEYCLOAK_FIELD_OSLEVEL, RECDB_QSTRING);
-    nickserv_conf.keycloak_field_oslevel = str ? str : "";
+    nickserv_kc_conf_string(&nickserv_conf.keycloak_field_oslevel, conf_node, KEY_KEYCLOAK_FIELD_OSLEVEL);
 
     str = database_get_data(conf_node, KEY_KEYCLOAK_TIMEOUT, RECDB_QSTRING);
     nickserv_conf.keycloak_timeout = str ? strtoul(str, NULL, 0) : 2500;
@@ -7444,6 +7461,7 @@ nickserv_conf_read(void)
     str = database_get_data(conf_node, KEY_KEYCLOAK_MAX_PENDING, RECDB_QSTRING);
     nickserv_conf.keycloak_max_pending = str ? strtoul(str, NULL, 0) : 64;
 
+    nickserv_conf.keycloak_refused = 0;
     if (nickserv_conf.keycloak_enable) {
         /* { key, value }: each must be non-empty. */
         const char *required[][2] = {
@@ -7456,7 +7474,13 @@ nickserv_conf_read(void)
         /* Room for every key name above, with separators. */
         char missing[256];
         unsigned int ii;
+        int refused = 0;
+        const char *curl_name;
 
+        if (nickserv_conf.ldap_enable) {
+            log_module(MAIN_LOG, LOG_ERROR, "keycloak_enable and ldap_enable are both on in config; turn one of them off!");
+            refused = 1;
+        }
         missing[0] = '\0';
         for (ii = 0; ii < ArrayLength(required); ii++) {
             if (*required[ii][1])
@@ -7467,12 +7491,36 @@ nickserv_conf_read(void)
         }
         if (missing[0]) {
             log_module(MAIN_LOG, LOG_ERROR, "keycloak_enable is on in config, but these keys are empty or missing: %s!", missing);
-            exit(2);
+            refused = 1;
         }
         /* 0 would answer every Keycloak call "busy". */
         if (nickserv_conf.keycloak_max_pending == 0) {
             log_module(MAIN_LOG, LOG_ERROR, "keycloak_enable is on in config, but keycloak_max_pending is 0; it must be at least 1!");
-            exit(2);
+            refused = 1;
+        }
+        /* Below the minimum no login could be answered by Keycloak; above
+         * the maximum (or a negative number, which strtoul() wraps) a
+         * stalled request holds its slot, and its user, for minutes. */
+        if (nickserv_conf.keycloak_timeout < KEYCLOAK_TIMEOUT_MIN
+            || nickserv_conf.keycloak_timeout > KEYCLOAK_TIMEOUT_MAX) {
+            log_module(MAIN_LOG, LOG_ERROR, "keycloak_enable is on in config, but keycloak_timeout is %u; it must be %u to %u (milliseconds)!",
+                       nickserv_conf.keycloak_timeout, KEYCLOAK_TIMEOUT_MIN, KEYCLOAK_TIMEOUT_MAX);
+            refused = 1;
+        }
+        /* Every Keycloak request starts with a name look-up for the
+         * Keycloak host; libcurl without an asynchronous resolver makes it
+         * in the calling thread, which here is all of X3. */
+        if (!x3kc_async_dns(&curl_name)) {
+            log_module(MAIN_LOG, LOG_ERROR, "keycloak_enable is on in config, but this libcurl (%s) resolves names synchronously (no AsynchDNS): every name look-up for the Keycloak host would block all of X3. Use a libcurl built with the threaded resolver or c-ares!",
+                       curl_name);
+            refused = 1;
+        }
+        if (refused) {
+            if (!read_before)
+                exit(2);
+            nickserv_conf.keycloak_refused = 1;
+            nickserv_conf.ldap_enable = 0;
+            log_module(MAIN_LOG, LOG_ERROR, "Rehash: the keycloak_* settings above were refused; X3 keeps running, Keycloak logins answer that the account server cannot be reached and LDAP stays off, until a rehash with settings X3 accepts.");
         }
     }
 
@@ -7480,8 +7528,11 @@ nickserv_conf_read(void)
 #endif
 
     /* Whatever the account backend (LDAP, Keycloak, neither). */
+    /* Absent or empty: on exactly when Keycloak logins are (the default
+     * follows keycloak_enable; an explicit 0 or 1 wins in any mode). */
     str = database_get_data(conf_node, KEY_SASL_ANNOUNCE, RECDB_QSTRING);
-    nickserv_conf.sasl_announce = str ? strtoul(str, NULL, 0) : 1;
+    nickserv_conf.sasl_announce = (str && *str) ? strtoul(str, NULL, 0)
+                                                : (nickserv_conf.keycloak_enable ? 1 : 0);
     /* Turned on by a rehash: tell the network now.  Turned off: nothing
      * more is sent (a queued announcement sends nothing), and no empty
      * list either -- fork servers drop services' list when X3 leaves. */

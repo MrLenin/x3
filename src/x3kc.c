@@ -27,6 +27,7 @@
 #include "x3kc.h"
 #include "x3kc_pure.h"
 
+#include <curl/curl.h>
 #include <kc/kc.h>
 #include <kc/kc_jwt.h>
 #include <kc/kc_keycloak.h>
@@ -1078,6 +1079,15 @@ x3kc_init(void)
     }
 }
 
+int
+x3kc_async_dns(const char **version)
+{
+    const curl_version_info_data *info = curl_version_info(CURLVERSION_NOW);
+
+    *version = info && info->version ? info->version : "unknown version";
+    return info && (info->features & CURL_VERSION_ASYNCHDNS) ? 1 : 0;
+}
+
 void
 x3kc_configure(void)
 {
@@ -1085,14 +1095,20 @@ x3kc_configure(void)
     struct kc_config cfg;
     int restart;
 
-    if (!conf->keycloak_enable) {
-        /* Turned off by a rehash: drop the configuration (see below for
-         * what happens to requests in flight).  Never started: nothing
-         * of kc is touched, so no libcurl handle and no keycloak log. */
+    if (!conf->keycloak_enable || conf->keycloak_refused) {
+        /* Turned off by a rehash, or a rehash's settings were refused:
+         * drop the configuration (see below for what happens to requests
+         * in flight).  Never started: nothing of kc is touched, so no
+         * libcurl handle and no keycloak log.  Refused: every call is
+         * answered X3KC_UNREACHABLE (kc_configured is 0) until a rehash
+         * brings settings nickserv_conf_read() accepts. */
         if (kc_configured) {
             x3kc_stop();
             x3kc_forget_applied();
-            log_module(KC_LOG, LOG_INFO, "Keycloak logins off (keycloak_enable 0).");
+            if (conf->keycloak_enable)
+                log_module(KC_LOG, LOG_ERROR, "Keycloak logins stopped: the rehashed keycloak_* settings were refused; logins answer that the account server cannot be reached until a rehash with settings X3 accepts.");
+            else
+                log_module(KC_LOG, LOG_INFO, "Keycloak logins off (keycloak_enable 0).");
         }
         return;
     }

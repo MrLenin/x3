@@ -294,7 +294,8 @@
         // keycloak_enable on, keycloak_url, keycloak_realm,
         // keycloak_client_id, keycloak_client_secret and
         // keycloak_account_url must be set.  x3.conf.example describes
-        // every key.  Empty strings mean the key is unset.
+        // every key.  Empty strings mean the key is unset (an empty
+        // sasl_announce: on exactly when keycloak_enable is).
         "keycloak_enable" "%X3_KEYCLOAK_ENABLE%";
         "keycloak_url" "%X3_KEYCLOAK_URL%";
         "keycloak_realm" "%X3_KEYCLOAK_REALM%";

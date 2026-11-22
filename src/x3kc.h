@@ -73,8 +73,16 @@ typedef void (*x3kc_done_cb)(enum x3kc_result res, void *data);
 /* Brings the Keycloak client in line with the nickserv block's keycloak_*
  * settings, which nickserv_conf_read() has just read and checked.  Called
  * at the end of every nickserv_conf_read() and from init_nickserv(); a
- * call that finds nothing changed does nothing. */
+ * call that finds nothing changed does nothing.  With keycloak_refused set
+ * it leaves Keycloak unconfigured (every call answered X3KC_UNREACHABLE). */
 void x3kc_configure(void);
+
+/* 1 if the libcurl X3 runs with resolves names without blocking
+ * (CURL_VERSION_ASYNCHDNS: the threaded resolver or c-ares).  Without it a
+ * slow or unanswered DNS look-up for the Keycloak host would stall all of
+ * X3 for as long as the look-up takes, so Keycloak mode is refused.
+ * *version: libcurl's version string, for the log. */
+int x3kc_async_dns(const char **version);
 
 /* Registers the seam's exit function.  init_nickserv() calls it right
  * after registering nickserv_db_cleanup, so that at exit the seam lets go
