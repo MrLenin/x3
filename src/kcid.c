@@ -117,6 +117,17 @@ kcid_decide(const char *stored, int replaced, int reset_on, int suspended,
     return KCID_REFUSE_MISMATCH;
 }
 
+enum kcid_verdict
+kcid_decide_no_id(const char *stored, int keycloak_mode, unsigned long stamp_ts,
+                  unsigned long registered)
+{
+    if (!keycloak_mode || stored)
+        return KCID_PASS;
+    if (stamp_ts && stamp_ts == registered)
+        return KCID_PASS;
+    return KCID_REFUSE_UNBOUND;
+}
+
 int
 kcid_notice_take(struct kcid_notice_limit *lim, long now)
 {

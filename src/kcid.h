@@ -53,6 +53,22 @@ enum kcid_verdict {
 enum kcid_verdict kcid_decide(const char *stored, int replaced, int reset_on,
                               int suspended, int keycloak_mode, const char *id);
 
+/* The decision for an account stamp that carries NO Keycloak id, for a
+ * handle X3 has (handle_account()).  stored: the handle's id (NULL for
+ * none); keycloak_mode: keycloak_enable; stamp_ts: the stamp's account
+ * timestamp (0 for none); registered: the handle's registration date.
+ * KCID_REFUSE_UNBOUND in Keycloak mode for a handle with no id stored,
+ * unless stamp_ts is non-zero and equal to registered -- X3's own stamp
+ * (X3 stamps a login it makes as name:registered, with no id; a burst
+ * replays it after a restart).  Any other no-id stamp comes from an ircd's
+ * own login (EXTENDED_ACCOUNTS off, an ID token without a UUID sub, an
+ * impersonated SASL_TRUSTED_AUTHZID login, AC R with no timestamp slot),
+ * and a Keycloak user of the handle's name is no proof that it owns the
+ * handle; an oper binds it with REBIND.  KCID_PASS otherwise: LDAP and
+ * local mode, and a handle with an id stored (fail open, as before). */
+enum kcid_verdict kcid_decide_no_id(const char *stored, int keycloak_mode,
+                                    unsigned long stamp_ts, unsigned long registered);
+
 /* The oper notices for refused ids (NSMSG_IDENTITY_*), rate-limited: the
  * first goes out at once and opens a minute; the ones that follow within
  * it are held and counted, and the count goes out when the minute is over

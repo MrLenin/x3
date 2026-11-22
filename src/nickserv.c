@@ -386,6 +386,7 @@ static const struct message_entry msgtab[] = {
     { "NSMSG_IDENTITY_MISMATCH", "Account $b%s$b was announced with a different Keycloak id (%s, stored %s): login refused. REBIND the account if the user was recreated." },
     { "NSMSG_IDENTITY_SUSPENDED", "Account $b%s$b was announced with a different Keycloak id (%s, stored %s): login refused. The account is suspended, so it was not reset." },
     { "NSMSG_IDENTITY_UNBOUND", "Account $b%s$b is not linked to a Keycloak user: a login as Keycloak user %s was refused. REBIND the account if that user owns it." },
+    { "NSMSG_IDENTITY_UNBOUND_NO_ID", "Account $b%s$b is not linked to a Keycloak user: a login announced by %s without a Keycloak id was refused. REBIND the account if its Keycloak user owns it." },
     { "NSMSG_IDENTITY_HELD", "%u more Keycloak id refusal(s) in the last minute; see the log." },
     { "NSMSG_KC_FAIL", "There was a problem contacting the account server. Please try again later." },
     { "NSMSG_KC_NOT_LINKED", "Account $b%s$b is not linked to a Keycloak user yet; ask a network operator." },
@@ -764,7 +765,20 @@ handle_kcid_refused(const char *who, int burst, const char *account, const char 
          * Keycloak user for this handle at the switch, or an oper unbound
          * it (REBIND *).  A Keycloak user of the same name now is no proof
          * that it is the same account, so nothing is bound by name; an
-         * oper REBINDs the handle if that user owns it. */
+         * oper REBINDs the handle if that user owns it.  No id (NULL or
+         * ""): an account stamp that carried none (kcid_decide_no_id()),
+         * said in its own words. */
+        if (!id || !id[0]) {
+            log_module(MAIN_LOG, LOG_WARNING,
+                       "%s was announced logged in to account %s with no Keycloak id%s, "
+                       "but the account is not linked to a Keycloak user: refused "
+                       "(an oper binds it with REBIND)",
+                       who, account, burst ? " during a burst" : "");
+            if (identity_notice_allowed())
+                global_message_args(MESSAGE_RECIPIENT_OPERS, "NSMSG_IDENTITY_UNBOUND_NO_ID",
+                                    account, who);
+            break;
+        }
         log_module(MAIN_LOG, LOG_WARNING,
                    "%s logged in to account %s as Keycloak user %s%s, but the account "
                    "is not linked to a Keycloak user: refused (an oper binds it with REBIND)",
@@ -7973,11 +7987,28 @@ handle_account(struct userNode *user, const char *stamp)
      * nothing below may refuse the login that caused it, so the timestamp
      * check is skipped for it (the fresh record is not suspended, and the
      * autocreate does not apply to a handle that exists).  An id equal to
-     * the stored one skips the timestamp check too (see there).  No id on
-     * the wire checks nothing here (fail open).  None stored: LDAP and
-     * local mode adopt the announced id once the login goes through;
-     * Keycloak mode refuses (KCID_REFUSE_UNBOUND), as for every login: the
-     * handle is linked by REBIND, never by a namesake's id. */
+     * the stored one skips the timestamp check too (see there).  None
+     * stored: LDAP and local mode adopt the announced id once the login
+     * goes through; Keycloak mode refuses (KCID_REFUSE_UNBOUND), as for
+     * every login: the handle is linked by REBIND, never by a namesake's
+     * id.
+     *
+     * No id on the wire (kcid_decide_no_id(), after the timestamp check
+     * below, so a stale timestamp is refused as one): with an id stored,
+     * nothing is checked here (fail open, as before); in LDAP and local
+     * mode, nothing either.  In Keycloak mode, for a handle with no id
+     * stored, the stamp is refused (KCID_REFUSE_UNBOUND, logged and told
+     * to opers like the refusals here) unless its timestamp is non-zero
+     * and equal to the handle's registration date: that is X3's own stamp
+     * (X3 stamps a login it makes as name:registered, with no id, and a
+     * burst replays it after a restart).  A no-id stamp with timestamp 0 is an
+     * ircd's own login (EXTENDED_ACCOUNTS off, an ID token without a UUID
+     * sub, an impersonated SASL_TRUSTED_AUTHZID login, AC R with no
+     * timestamp slot), and a Keycloak user of the handle's name is no
+     * proof that it owns the handle (user ruling 2026-11-21 23:14).  The
+     * user stays logged in at the ircd and is nobody to X3; an oper binds
+     * the handle with REBIND.  A name X3 has no handle for is not decided
+     * here: auto-create looks it up in Keycloak (stamp_lookup_begin()). */
     if (hi && wire_id[0]) {
         enum kcid_verdict verdict = handle_kcid_decide(hi, wire_id);
 
@@ -8026,6 +8057,16 @@ handle_account(struct userNode *user, const char *stamp)
                    "wire=%lu saxdb=%lu",
                    user->nick, stamp, (unsigned long)timestamp,
                    (unsigned long)hi->registered);
+        return;
+    }
+    /* No id on the wire: refused in Keycloak mode for a handle with no id
+     * stored, unless it is X3's own stamp (see the comment above the id
+     * decision). */
+    if (hi && !wire_id[0]
+        && kcid_decide_no_id(hi->kc_id, nickserv_conf.keycloak_enable ? 1 : 0,
+                             (unsigned long)timestamp, (unsigned long)hi->registered)
+           == KCID_REFUSE_UNBOUND) {
+        handle_kcid_refused(user->nick, user->uplink->burst, stamp, NULL, hi, KCID_REFUSE_UNBOUND);
         return;
     }
 #else

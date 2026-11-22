@@ -428,6 +428,37 @@ test_kcid_decide(void)
     assert(kcid_decide(NULL, 0, 1, 1, 1, A) == KCID_REFUSE_UNBOUND);
 }
 
+/* An account stamp with no Keycloak id on the wire, for a handle X3 has
+ * (handle_account(); user ruling 2026-11-21 23:14). */
+static void
+test_kcid_decide_no_id(void)
+{
+    const char *A = "a6e4EJ2tEdGAtADAT9QwyA";
+    const unsigned long REG = 1700000000UL;
+
+    /* Keycloak mode, none stored: refused (an ircd's own login with no
+     * id -- EXTENDED_ACCOUNTS off, no UUID sub, an impersonated login,
+     * AC R with no timestamp -- is not proof that the Keycloak user of
+     * that name owns this handle; an oper binds it with REBIND) ... */
+    assert(kcid_decide_no_id(NULL, 1, 0, REG) == KCID_REFUSE_UNBOUND);
+    assert(kcid_decide_no_id(NULL, 1, REG + 1, REG) == KCID_REFUSE_UNBOUND);
+    assert(kcid_decide_no_id(NULL, 1, REG - 1, REG) == KCID_REFUSE_UNBOUND);
+    /* ... unless it is X3's own stamp: its timestamp is the handle's
+     * registration date (a session X3 logged in, replayed in a burst) */
+    assert(kcid_decide_no_id(NULL, 1, REG, REG) == KCID_PASS);
+    /* a handle registered at 0 (never in practice): a timestamp of 0 is
+     * no timestamp, and is still refused */
+    assert(kcid_decide_no_id(NULL, 1, 0, 0) == KCID_REFUSE_UNBOUND);
+    /* Keycloak mode, an id stored: fail open, as before */
+    assert(kcid_decide_no_id(A, 1, 0, REG) == KCID_PASS);
+    assert(kcid_decide_no_id(A, 1, REG, REG) == KCID_PASS);
+    assert(kcid_decide_no_id(A, 1, REG + 1, REG) == KCID_PASS);
+    /* LDAP or local mode: nothing changes, stored or not */
+    assert(kcid_decide_no_id(NULL, 0, 0, REG) == KCID_PASS);
+    assert(kcid_decide_no_id(NULL, 0, REG + 1, REG) == KCID_PASS);
+    assert(kcid_decide_no_id(A, 0, 0, REG) == KCID_PASS);
+}
+
 /* The compact form: 22 characters carry 132 bits, the UUID 128, so the
  * last character's low 4 bits are always 0 in the form the ircd and
  * kcid_from_uuid() write.  The decoder refuses any other last character;
@@ -509,6 +540,7 @@ int main(void)
 {
     test_kcid_forms();
     test_kcid_decide();
+    test_kcid_decide_no_id();
     test_kcid_notice_limit();
 #ifdef WITH_KEYCLOAK
     test_seam();
