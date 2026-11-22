@@ -213,8 +213,10 @@ Before the day:
 - keycloak_timeout below the LOC_TIMEOUT the legacy servers really run
   with (3 seconds by default; check their ircd.conf), or their users see
   a failed login before X3's answer arrives.
-- The Keycloak host's name must resolve reliably from X3's host (a stalled
-  DNS lookup holds X3 up); pin it in /etc/hosts if in doubt.
+- The Keycloak host's name must resolve reliably from X3's host: while a
+  DNS lookup stalls, logins fail at keycloak_timeout (and on a libcurl
+  older than 7.87.0, which X3 warns about at start-up, the stalled lookup
+  also holds X3 up); pin it in /etc/hosts if in doubt.
 - A user renamed in Keycloak later gets a second X3 account at the first
   login under the new name (X3 does not follow renames yet): avoid renames.
 

@@ -337,13 +337,16 @@
         // reached (LDAP is not turned on in its place).
         //
         // X3 does not wait for Keycloak: each request runs in the
-        // background and is answered by keycloak_timeout.  That holds only
-        // while the Keycloak host's name resolves: libcurl's resolver runs
-        // in a thread, but a lookup that stalls still holds X3 up when its
-        // request is given up.  Make the name resolve reliably -- a local
-        // resolver, or the address pinned in /etc/hosts (an address in
-        // keycloak_url works too, at the cost of certificate checks against
-        // a name).
+        // background and is answered by keycloak_timeout, also when the
+        // lookup of the Keycloak host's name stalls: libcurl's resolver
+        // runs in a thread, and the request is given up without waiting for
+        // it.  Only on a libcurl older than 7.87.0 (at build or at run
+        // time; X3 logs a warning at start-up then) does a stalled lookup
+        // hold X3 up when its request is given up, until the lookup gives
+        // up too.  Make the name resolve reliably anyway, or logins fail at
+        // keycloak_timeout while it stalls -- a local resolver, or the
+        // address pinned in /etc/hosts (an address in keycloak_url works
+        // too, at the cost of certificate checks against a name).
         //
         // Security: X3 reads the user's id ("sub") and name from the ID
         // token of the password grant without checking its signature, and
