@@ -266,5 +266,9 @@ int check_bans(struct userNode *user, const char *channel);
 int trace_check_bans(struct userNode *user, struct chanNode *chan);
 
 void chanserv_markers_changed(struct chanNode *channel, const char *source);
+/* The protocol code has just given our copy of `channel' another timestamp:
+ * a registration with a saved timestamp takes it, and ChanServ is opped
+ * again if it is a member without ops (not while suspended). */
+void chanserv_ts_followed(struct chanNode *channel);
 
 #endif

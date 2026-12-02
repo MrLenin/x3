@@ -1612,12 +1612,54 @@ static CMD_FUNC(cmd_error_nick)
 struct create_desc {
     struct userNode *user;
     time_t when;
+    int create;     /* a CREATE (else a JOIN or an SVSJOIN) */
+    int stamped;    /* the line carried `when' (else it is our `now') */
 };
 
+/* A JOIN or CREATE for a channel we know.  For a registered channel the
+ * line's timestamp counts: it is the one the sending server holds.
+ * - OLDER than ours: the network took it.  A CREATE re-stamps the channel
+ *   without a wipe; a JOIN wipes it on every server, so our copy is
+ *   replaced too (wipeout_channel() re-ops our bots and re-sets the modes,
+ *   the new-channel hooks the mode lock and the markers).  Either way the
+ *   registration follows (chanserv_ts_followed()).
+ * - NEWER, and our copy has nobody in it: this member is the first of a
+ *   channel the network made again.  By a CREATE it is a fresh channel
+ *   (no +R): we keep the registration's timestamp, and handle_join()'s
+ *   marker re-dates the channel to it.  By a JOIN it is a kept empty
+ *   channel revived (its timestamp bumped), which may carry +R already: we
+ *   take its timestamp, and the marker carries that one -- no re-date.
+ * - NEWER, our copy has members: a line that crossed one of ours; nothing.
+ * An unregistered channel: as always, the line's timestamp is not used. */
 static void
 join_helper(struct chanNode *chan, void *data)
 {
     struct create_desc *cd = data;
+
+    if (chan->channel_info && cd->stamped && cd->when > 0) {
+        if (cd->when < chan->timestamp) {
+            log_module(MAIN_LOG, LOG_INFO, "%s %s with an older timestamp: %lu -> %lu.",
+                       cd->create ? "CREATE" : "JOIN", chan->name,
+                       (unsigned long)chan->timestamp, (unsigned long)cd->when);
+            if (cd->create) {
+                chan->timestamp = cd->when;
+                chanserv_ts_followed(chan);
+            } else {
+                /* handle_new_channel() follows. */
+                AddChannel(chan->name, cd->when, NULL, NULL, NULL);
+            }
+        } else if (cd->when > chan->timestamp && !chan->members.used) {
+            if (cd->create) {
+                log_module(MAIN_LOG, LOG_INFO, "CREATE %s at %lu as its first member: it keeps %lu.",
+                           chan->name, (unsigned long)cd->when, (unsigned long)chan->timestamp);
+            } else {
+                log_module(MAIN_LOG, LOG_INFO, "JOIN %s at %lu as its first member: taking it (was %lu).",
+                           chan->name, (unsigned long)cd->when, (unsigned long)chan->timestamp);
+                chan->timestamp = cd->when;
+                chanserv_ts_followed(chan);
+            }
+        }
+    }
     AddChannelUser(cd->user, chan);
 }
 
@@ -1644,6 +1686,8 @@ static CMD_FUNC(cmd_create)
         return 0;
     cd.user = user;
     cd.when = atoi(argv[2]);
+    cd.create = 1;
+    cd.stamped = 1;
     parse_foreach(argv[1], join_helper, create_helper, NULL, NULL, &cd);
     return 1;
 }
@@ -1654,12 +1698,16 @@ static CMD_FUNC(cmd_join)
 
     if (!(cd.user = GetUserH(origin)))
         return 0;
+    cd.create = 0;
     if (argc < 2)
         return 0;
-    else if (argc < 3)
+    else if (argc < 3) {
         cd.when = now;
-    else
+        cd.stamped = 0;
+    } else {
         cd.when = atoi(argv[2]);
+        cd.stamped = 1;
+    }
     parse_foreach(argv[1], join_helper, create_helper, NULL, NULL, &cd);
     return 1;
 }
@@ -1670,12 +1718,16 @@ static CMD_FUNC(cmd_svsjoin)
 
     if (!(cd.user = GetUserH(argv[1])))
         return 0;
+    cd.create = 0;
     if (argc < 3)
         return 0;
-    else if (argc < 4)
+    else if (argc < 4) {
         cd.when = now;
-    else
+        cd.stamped = 0;
+    } else {
         cd.when = atoi(argv[3]);
+        cd.stamped = 1;
+    }
     parse_foreach(argv[2], join_helper, create_helper, NULL, NULL, &cd);
     return 1;
 }
@@ -2287,11 +2339,17 @@ static CMD_FUNC(cmd_burst)
 
     in_timestamp = atoi(argv[2]);
     if ((cNode = dict_find(unbursted_channels, argv[1], NULL))) {
+        /* A channel we burst at our own link takes the uplink's
+         * timestamp, in either direction (for now), and the registration
+         * follows it below: AddChannel() sees the same timestamp and runs
+         * no new-channel hook. */
         cNode->timestamp = in_timestamp;
         dict_remove(unbursted_channels, cNode->name);
         irc_burst(cNode);
-    }
-    cNode = AddChannel(argv[1], in_timestamp, modes, banlist, exemptlist);
+        cNode = AddChannel(argv[1], in_timestamp, modes, banlist, exemptlist);
+        chanserv_ts_followed(cNode);
+    } else
+        cNode = AddChannel(argv[1], in_timestamp, modes, banlist, exemptlist);
     cData = cNode->channel_info;
 
     if (!cData) {
@@ -2541,6 +2599,8 @@ static CMD_FUNC(cmd_mode)
     struct userNode *un;
     char *sethost; // sethost - reed/apples
     int i; // sethost - reed/apples
+    time_t ts;
+    int followed = 0;
 
     if (argc < 3)
         return 0;
@@ -2570,16 +2630,32 @@ static CMD_FUNC(cmd_mode)
         log_module(MAIN_LOG, LOG_ERROR, "Unable to find channel %s whose mode is changing.", argv[1]);
         return 0;
     }
+    /* The timestamp the sending server holds: every server appends it to a
+     * channel MODE it relays, a user's too. */
+    ts = server_chanmode_ts(argc, argv);
     if ((un = GetUserH(origin))) {
         struct modeNode *mn;
         /* Update idle time for person setting the mode */
         if ((mn = GetUserMode(cn, un)))
             mn->idle_since = now;
-    } else {
-        /* If it came from a server, reset timestamp to re-sync. */
-        time_t ts = server_chanmode_ts(argc, argv);
-        if (ts)
+    }
+    if (cn->channel_info) {
+        /* A registered channel keeps one timestamp: an older one, from any
+         * source, is the network's (a re-date, or the bounce of one of our
+         * own MODEs stamped too new), and is followed once the modes are
+         * applied; a newer one is not taken. */
+        if (ts && ts < cn->timestamp) {
+            log_module(MAIN_LOG, LOG_INFO, "MODE %s from %s with an older timestamp: %lu -> %lu.",
+                       cn->name, origin ? origin : "?", (unsigned long)cn->timestamp, (unsigned long)ts);
             cn->timestamp = ts;
+            followed = 1;
+        } else if (ts && ts > cn->timestamp) {
+            log_module(MAIN_LOG, LOG_INFO, "MODE %s from %s with a newer timestamp %lu: keeping %lu.",
+                       cn->name, origin ? origin : "?", (unsigned long)ts, (unsigned long)cn->timestamp);
+        }
+    } else if (!un && ts) {
+        /* If it came from a server, reset timestamp to re-sync. */
+        cn->timestamp = ts;
     }
 
     /* un is NULL for a server-sourced MODE (netjoin resync, TS bounce, a
@@ -2598,15 +2674,22 @@ static CMD_FUNC(cmd_mode)
             irc_mode(opserv, cn, modes);
             irc_mode(opserv, cn, DefConChanModes);
         }
+        if (followed)
+            chanserv_ts_followed(cn);
         return 1;
     }
 
 
-    if (!mod_chanmode(un, cn, argv+2, argc-2, MCP_ALLOW_OVB|MCP_FROM_SERVER|(un ? MC_NOTIFY : 0)))
+    if (!mod_chanmode(un, cn, argv+2, argc-2, MCP_ALLOW_OVB|MCP_FROM_SERVER|(un ? MC_NOTIFY : 0))) {
+        if (followed)
+            chanserv_ts_followed(cn);
         return 0;
+    }
     /* Whatever the source: the mode-change hooks run only for a user's
      * MODE (MC_NOTIFY), and none of them puts a registration marker back. */
     chanserv_markers_changed(cn, origin);
+    if (followed)
+        chanserv_ts_followed(cn);
     return 1;
 }
 

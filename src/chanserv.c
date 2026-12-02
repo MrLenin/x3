@@ -1466,6 +1466,43 @@ chanserv_set_channel_ts(struct chanData *cData, time_t ts)
     cData->channel_ts = ts;
 }
 
+/* The protocol code has just given our copy of `channel' another timestamp
+ * (an older one from any line, or a younger one that is the first member of
+ * a channel we held empty).  A registration whose timestamp is set follows
+ * it: the saved timestamp is the one the network holds.  Every MODE X3
+ * sends is stamped with the node's timestamp, so a MODE that came before
+ * this one, stamped with the old one, may have been bounced: whatever took
+ * ChanServ's op away, it is given back here, now stamped with the
+ * network's timestamp -- unless the registration is suspended (ChanServ is
+ * out of the channel then) or ChanServ is not in the channel. */
+void
+chanserv_ts_followed(struct chanNode *channel)
+{
+    struct chanData *cData;
+    struct modeNode *mn;
+    struct mod_chanmode change;
+
+    if(!channel || !(cData = channel->channel_info) || !cData->channel_ts)
+        return;
+    if(cData->channel_ts != channel->timestamp)
+    {
+        log_module(CS_LOG, LOG_INFO, "Channel %s: following the network's timestamp %lu -> %lu.",
+                   channel->name, (unsigned long)cData->channel_ts, (unsigned long)channel->timestamp);
+        chanserv_set_channel_ts(cData, channel->timestamp);
+    }
+    if(!chanserv || IsSuspended(cData))
+        return;
+    if(!(mn = GetUserMode(channel, chanserv)) || (mn->modes & MODE_CHANOP))
+        return;
+    log_module(CS_LOG, LOG_INFO, "Channel %s: ChanServ is not opped after the timestamp change; opping it (timestamp %lu).",
+               channel->name, (unsigned long)channel->timestamp);
+    mod_chanmode_init(&change);
+    change.argc = 1;
+    change.args[0].mode = MODE_CHANOP;
+    change.args[0].u.member = mn;
+    mod_chanmode_announce(chanserv, channel, &change);
+}
+
 static struct userData*
 add_channel_user(struct chanData *channel, struct handle_info *handle, unsigned short access_level, time_t seen, const char *info, time_t accessexpiry)
 {
@@ -8724,6 +8761,10 @@ handle_new_channel(struct chanNode *channel, UNUSED_ARG(void *extra))
 
     if(self->uplink && !self->uplink->burst && channel->channel_info->topic)
         SetChannelTopic(channel, chanserv, chanserv, channel->channel_info->topic, 1);
+
+    /* An older BURST or JOIN replaced the channel: its timestamp is the
+     * registration's now. */
+    chanserv_ts_followed(channel);
 }
 
 /* Configuration keys that name a channel some part of X3 uses: a bot sits
@@ -9790,8 +9831,10 @@ handle_server_link(struct server *server, UNUSED_ARG(void *extra))
     for(cData = channelList; cData; cData = cData->next)
     {
         /* A registration saved without the key (an older X3, or a write a
-         * crash lost) takes the channel's timestamp now. */
-        if(settled && !cData->channel_ts)
+         * crash lost) takes the channel's timestamp now; so does one whose
+         * channel holds another timestamp now (the uplink's burst set it,
+         * or the channel was absent and is created at our start time). */
+        if(settled && cData->channel_ts != cData->channel->timestamp)
             chanserv_set_channel_ts(cData, cData->channel->timestamp);
         if(!IsSuspended(cData))
             cData->may_opchan = 1;
