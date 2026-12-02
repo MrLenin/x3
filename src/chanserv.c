@@ -118,6 +118,7 @@
 #define KEY_NOTES                   "notes"
 #define KEY_TOPIC_MASK              "topic_mask"
 #define KEY_OWNER_TRANSFER          "owner_transfer"
+#define KEY_CHANNEL_TS              "channel_ts"
 #define KEY_RENAMED_FROM            "renamed_from"
 #define KEY_MAXSETINFO              "maxsetinfo"
 
@@ -1421,6 +1422,21 @@ register_channel(struct chanNode *cNode, char *registrar)
     cNode->channel_info = channel;
 
     return channel;
+}
+
+/* The registration's saved channel timestamp (KEY_CHANNEL_TS): the one
+ * timestamp the channel keeps for the registration's life.  Every change of
+ * it goes through here.  It requests no database write: the key goes out
+ * with the ordinary periodic and exit writes, like the rest of the record;
+ * a write lost to a crash is made good by the capture at the next link. */
+static void
+chanserv_set_channel_ts(struct chanData *cData, time_t ts)
+{
+    if(cData->channel_ts == ts)
+        return;
+    log_module(CS_LOG, LOG_INFO, "Channel %s: saved timestamp %lu -> %lu.",
+               cData->channel->name, (unsigned long)cData->channel_ts, (unsigned long)ts);
+    cData->channel_ts = ts;
 }
 
 static struct userData*
@@ -2913,6 +2929,8 @@ static CHANSERV_FUNC(cmd_register)
         mod_chanmode_announce(chanserv, channel, change);
         mod_chanmode_free(change);
     }
+    /* The registration starts on the channel as the network holds it. */
+    chanserv_set_channel_ts(cData, channel->timestamp);
     /* Always announce the ircd's registration marker (+R) on registration;
      * off_channel only governs whether ChanServ itself joins/leaves the
      * channel above, not whether the ircd learns it's registered.
@@ -3131,6 +3149,10 @@ static CHANSERV_FUNC(cmd_move)
 
     if (chanserv_join)
         ss_cs_join_channel(target, spamserv_join);
+
+    /* The registration continues on the target: it takes that channel's
+     * timestamp (the target keeps its own). */
+    chanserv_set_channel_ts(target->channel_info, target->timestamp);
 
     /* Mark the target only now: a target nobody was in does not exist on
      * the ircd until ChanServ's join creates it, and a MODE sent before
@@ -9731,12 +9753,19 @@ handle_unreg(UNUSED_ARG(struct userNode *user), struct handle_info *handle, UNUS
 }
 
 static int 
-handle_server_link(UNUSED_ARG(struct server *server), UNUSED_ARG(void *extra))
+handle_server_link(struct server *server, UNUSED_ARG(void *extra))
 {
     struct chanData *cData;
+    /* The uplink's end of burst: our link has settled and every channel's
+     * timestamp is the one the network holds. */
+    int settled = (server == self->uplink);
 
     for(cData = channelList; cData; cData = cData->next)
     {
+        /* A registration saved without the key (an older X3, or a write a
+         * crash lost) takes the channel's timestamp now. */
+        if(settled && !cData->channel_ts)
+            chanserv_set_channel_ts(cData, cData->channel->timestamp);
         if(!IsSuspended(cData))
             cData->may_opchan = 1;
         if((cData->flags & CHANNEL_DYNAMIC_LIMIT)
@@ -10301,6 +10330,9 @@ chanserv_channel_read(const char *key, struct record_data *hir)
     cData->visited = str ? (time_t)strtoul(str, NULL, 0) : now;
     str = database_get_data(channel, KEY_OWNER_TRANSFER, RECDB_QSTRING);
     cData->ownerTransfer = str ? (time_t)strtoul(str, NULL, 0) : 0;
+    /* Into the field only: the node above is still created with `now`. */
+    str = database_get_data(channel, KEY_CHANNEL_TS, RECDB_QSTRING);
+    cData->channel_ts = str ? (time_t)strtoul(str, NULL, 10) : 0;
     if((obj = database_get_data(channel, KEY_RENAMED_FROM, RECDB_OBJECT)))
         for(it = dict_first(obj); it; it = iter_next(it))
         {
@@ -10625,6 +10657,8 @@ chanserv_write_channel(struct saxdb_context *ctx, struct chanData *channel)
 
     if(channel->ownerTransfer)
         saxdb_write_int(ctx, KEY_OWNER_TRANSFER, channel->ownerTransfer);
+    if(channel->channel_ts)
+        saxdb_write_int(ctx, KEY_CHANNEL_TS, channel->channel_ts);
 
     renamed_from_prune(channel, NULL);
     if(channel->renamed_from)

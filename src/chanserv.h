@@ -95,6 +95,7 @@ struct chanData
     time_t		visited;
     time_t 		limitAdjusted;
     time_t              ownerTransfer;
+    time_t              channel_ts; /* the channel's timestamp, kept for the registration's life; saved; 0 = not captured */
     time_t              markersRestored; /* last chanserv_markers_changed() put-back; not saved */
 
     char		*topic;
