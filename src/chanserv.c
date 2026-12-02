@@ -1302,6 +1302,41 @@ chanserv_assert_markers(struct chanNode *channel)
     chanserv_set_markers(channel, chanserv_marker_modes() & ~channel->modes);
 }
 
+/* Mark a channel name on which a registration starts -- a REGISTER, or a
+ * registration MOVEd onto the name: the markers as chanserv_assert_markers()
+ * sends them, then -R, then +R again, three separate MODE lines.
+ *
+ * A Nefarious server that keeps channel metadata keeps a registered
+ * channel's under the channel's NAME: on -R it wipes its stored rows for
+ * the name, on +R it loads them.  A registration that ended without its -R
+ * reaching the ircd -- the channel did not exist there at that moment (a
+ * MODE for a channel that does not exist is dropped), or X3 was not
+ * linked -- leaves its rows stored on every server, and the next +R of the
+ * name would load them into a registration they do not belong to, private
+ * entries included.  The -R in the middle is the wipe every such server
+ * runs; each line is an ordinary mode change that any server relays,
+ * whether or not it keeps metadata.  Metadata set on the channel before it
+ * was registered goes too (the first +R stores it, the -R wipes it).
+ *
+ * Only where a registration STARTS on the name.  Everywhere else a marker
+ * is put back (database load, handle_new_channel(), handle_join(),
+ * chanserv_markers_changed(), unsuspend) the registration continues and
+ * the stored metadata is its own.  Only +R is toggled: +z (off_channel)
+ * stays as chanserv_assert_markers() left it.  Nothing reacts to the -R
+ * on our side: X3 does not receive its own MODE back, so
+ * chanserv_markers_changed() never sees it. */
+static void
+chanserv_mark_new_registration(struct chanNode *channel)
+{
+    struct mod_chanmode change;
+
+    chanserv_assert_markers(channel);
+    mod_chanmode_init(&change);
+    change.modes_clear = MODE_REGISTERED;
+    mod_chanmode_announce(chanserv, channel, &change);
+    chanserv_set_markers(channel, MODE_REGISTERED);
+}
+
 /* A marker taken off again this soon after ChanServ put it back is taken
  * for an answer to the put-back (an ircd bouncing it, another services
  * server removing it each time), not a new change, and is left alone. */
@@ -2921,8 +2956,10 @@ static CHANSERV_FUNC(cmd_register)
      * goes with it, to keep the registered channel alive while empty.
      * The markers are announced by themselves, after the mode lock and
      * ChanServ's own join (which is what creates a channel that did not
-     * exist yet), and stay out of the lock; see CHANSERV_MARKER_MODES. */
-    chanserv_assert_markers(channel);
+     * exist yet), and stay out of the lock; see CHANSERV_MARKER_MODES.
+     * A new registration: +R, -R, +R, so that no server keeps metadata
+     * stored under an earlier registration of the name. */
+    chanserv_mark_new_registration(channel);
 
     /* Initialize the channel's max user record. */
     cData->max = channel->members.used;
@@ -3134,8 +3171,11 @@ static CHANSERV_FUNC(cmd_move)
 
     /* Mark the target only now: a target nobody was in does not exist on
      * the ircd until ChanServ's join creates it, and a MODE sent before
-     * that goes nowhere while X3's copy records the markers as set. */
-    chanserv_assert_markers(target);
+     * that goes nowhere while X3's copy records the markers as set.
+     * The registration starts on the target's name: mark it as a new
+     * registration (+R, -R, +R), so that metadata stored under an earlier
+     * registration of that name is dropped. */
+    chanserv_mark_new_registration(target);
 
     if(!IsSuspended(target->channel_info))
     {
