@@ -70,6 +70,10 @@ enum charOption {
 #define CHANNEL_OFFCHANNEL      0x00000100 /* (1 << 8) */
 #define CHANNEL_HOP_ALL         0x00000200 /* (1 << 9) */
 #define CHANNEL_UNREVIEWED      0x00000400 /* (1 << 10) */
+/* A registration started on a name it could not mark yet (the channel was
+ * not on the network): its +R, -R, +R re-mark is sent the first time the
+ * channel is marked there.  See chanserv_mark_new_registration(). */
+#define CHANNEL_REMARK_OWED     0x00000800 /* (1 << 11) */
 
 /* Flags with values over 0x20000000 or (1 << 29) will not work
  * because chanData.flags is a 30-bit field.

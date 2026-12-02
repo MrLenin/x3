@@ -140,7 +140,7 @@
 #define KEY_GOD_TIMEOUT             "god_timeout"
 
 #define CHANNEL_DEFAULT_FLAGS   (CHANNEL_OFFCHANNEL | CHANNEL_UNREVIEWED)
-#define CHANNEL_PRESERVED_FLAGS (CHANNEL_UNREVIEWED)
+#define CHANNEL_PRESERVED_FLAGS (CHANNEL_UNREVIEWED | CHANNEL_REMARK_OWED)
 #define CHANNEL_DEFAULT_OPTIONS "lmoooanpcnat"
 
 /* Administrative messages */
@@ -1277,7 +1277,7 @@ chanserv_marker_modes(void)
 
 /* Send `markers' to a channel, whatever X3's copy of its modes says. */
 static void
-chanserv_set_markers(struct chanNode *channel, chan_mode_t markers)
+chanserv_announce_markers(struct chanNode *channel, chan_mode_t markers)
 {
     struct mod_chanmode change;
 
@@ -1286,6 +1286,57 @@ chanserv_set_markers(struct chanNode *channel, chan_mode_t markers)
     mod_chanmode_init(&change);
     change.modes_set = markers;
     mod_chanmode_announce(chanserv, channel, &change);
+}
+
+/* Whether a MODE sent to `channel' now reaches the servers: X3 is linked,
+ * past its uplink's burst, and the channel has a member in our copy (a
+ * channel nobody is in does not exist on the ircd, which drops a MODE for
+ * it). */
+static int
+chanserv_markers_deliverable(struct chanNode *channel)
+{
+    return channel->members.used && self->uplink && !self->uplink->burst;
+}
+
+/* The re-mark of a registration that starts on a name: `first' (the
+ * markers), then -R, then +R, three separate MODE lines.  See
+ * chanserv_mark_new_registration(). */
+static void
+chanserv_remark(struct chanNode *channel, chan_mode_t first)
+{
+    struct mod_chanmode change;
+
+    chanserv_announce_markers(channel, first);
+    mod_chanmode_init(&change);
+    change.modes_clear = MODE_REGISTERED;
+    mod_chanmode_announce(chanserv, channel, &change);
+    chanserv_announce_markers(channel, MODE_REGISTERED);
+}
+
+/* Send `markers' to a channel, whatever X3's copy of its modes says --
+ * unless the registration still owes its re-mark (CHANNEL_REMARK_OWED, set
+ * by chanserv_mark_new_registration() when the lines could not reach the
+ * servers) and it can be delivered now: then the full re-mark goes instead,
+ * with every marker, and the debt is cleared.  Every place that marks a
+ * registered channel comes through here (chanserv_assert_markers() too),
+ * so the first of them that finds the channel on the network -- its first
+ * member's join, ChanServ's join creating it at unsuspend, a channel
+ * replaced by an older one, a marker put back -- pays the debt;
+ * handle_server_link() pays one owed by a channel that existed while X3
+ * was away. */
+static void
+chanserv_set_markers(struct chanNode *channel, chan_mode_t markers)
+{
+    struct chanData *cData = channel->channel_info;
+
+    if(cData && (cData->flags & CHANNEL_REMARK_OWED)
+       && chanserv_markers_deliverable(channel))
+    {
+        cData->flags &= ~CHANNEL_REMARK_OWED;
+        chanserv_remark(channel, chanserv_marker_modes());
+        return;
+    }
+    chanserv_announce_markers(channel, markers);
 }
 
 /* Set whichever of its markers a registered channel does not carry yet.
@@ -1319,22 +1370,35 @@ chanserv_assert_markers(struct chanNode *channel)
  * was registered goes too (the first +R stores it, the -R wipes it).
  *
  * Only where a registration STARTS on the name.  Everywhere else a marker
- * is put back (database load, handle_new_channel(), handle_join(),
- * chanserv_markers_changed(), unsuspend) the registration continues and
- * the stored metadata is its own.  Only +R is toggled: +z (off_channel)
- * stays as chanserv_assert_markers() left it.  Nothing reacts to the -R
- * on our side: X3 does not receive its own MODE back, so
- * chanserv_markers_changed() never sees it. */
+ * is put back -- database load, handle_new_channel(), handle_join(),
+ * chanserv_markers_changed(), unsuspend and suspension expiry, SET
+ * OFFCHANNEL (ss_cs_join_channel()), an ircd RENAME
+ * (chanserv_rename_marker()) -- the registration continues and the stored
+ * metadata is its own; those send +R only.  Only +R is toggled: +z
+ * (off_channel) stays as chanserv_assert_markers() left it.  Nothing
+ * reacts to the -R on our side: X3 does not receive its own MODE back, so
+ * chanserv_markers_changed() never sees it.
+ *
+ * A re-mark that cannot be delivered is owed.  A registration MOVEd from a
+ * suspended channel onto a name nobody is in (ChanServ does not join it)
+ * exists only in our copy: the ircd would drop all three lines, and the
+ * first user to create the channel would get handle_join()'s plain +R,
+ * which loads the earlier registration's rows.  So when the channel has no
+ * member (or X3 is not past its link), nothing is sent and the
+ * registration is flagged CHANNEL_REMARK_OWED (saved with the channel's
+ * flags, so it survives a restart); chanserv_set_markers() sends the full
+ * re-mark the first time the channel is marked on the network, and clears
+ * the flag.  A registration that owes nothing is never re-marked. */
 static void
 chanserv_mark_new_registration(struct chanNode *channel)
 {
-    struct mod_chanmode change;
-
-    chanserv_assert_markers(channel);
-    mod_chanmode_init(&change);
-    change.modes_clear = MODE_REGISTERED;
-    mod_chanmode_announce(chanserv, channel, &change);
-    chanserv_set_markers(channel, MODE_REGISTERED);
+    if(!chanserv_markers_deliverable(channel))
+    {
+        channel->channel_info->flags |= CHANNEL_REMARK_OWED;
+        return;
+    }
+    channel->channel_info->flags &= ~CHANNEL_REMARK_OWED;
+    chanserv_remark(channel, chanserv_marker_modes() & ~channel->modes);
 }
 
 /* A marker taken off again this soon after ChanServ put it back is taken
@@ -9779,6 +9843,10 @@ handle_server_link(UNUSED_ARG(struct server *server), UNUSED_ARG(void *extra))
     {
         if(!IsSuspended(cData))
             cData->may_opchan = 1;
+        /* A re-mark owed by a channel that is on the network now (it was
+         * created while X3 was away, or during the burst): send it. */
+        if((cData->flags & CHANNEL_REMARK_OWED) && cData->channel)
+            chanserv_set_markers(cData->channel, 0);
         if((cData->flags & CHANNEL_DYNAMIC_LIMIT)
            && dynlimit_headroom(cData->channel)
               < (long)chanserv_conf.adjust_threshold)
