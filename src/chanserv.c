@@ -1424,6 +1424,33 @@ register_channel(struct chanNode *cNode, char *registrar)
     return channel;
 }
 
+/* A saved channel timestamp as the database holds it: decimal digits only,
+ * a positive time that fits a time_t.  Anything else -- absent, empty,
+ * signed, not a number, zero, too large -- reads as 0 (not set), which the
+ * capture at the next link replaces; a corrupt value read as a time would
+ * never be replaced. */
+static time_t
+chanserv_parse_channel_ts(const char *str)
+{
+    unsigned long long val = 0;
+    unsigned int digits = 0;
+    time_t ts;
+
+    if(!str)
+        return 0;
+    for(; *str; str++)
+    {
+        /* 18 digits cannot overflow an unsigned long long. */
+        if(!isdigit((unsigned char)*str) || ++digits > 18)
+            return 0;
+        val = val * 10 + (unsigned long long)(*str - '0');
+    }
+    ts = (time_t)val;
+    if(ts <= 0 || (unsigned long long)ts != val)
+        return 0;
+    return ts;
+}
+
 /* The registration's saved channel timestamp (KEY_CHANNEL_TS): the one
  * timestamp the channel keeps for the registration's life.  Every change of
  * it goes through here.  It requests no database write: the key goes out
@@ -10332,7 +10359,7 @@ chanserv_channel_read(const char *key, struct record_data *hir)
     cData->ownerTransfer = str ? (time_t)strtoul(str, NULL, 0) : 0;
     /* Into the field only: the node above is still created with `now`. */
     str = database_get_data(channel, KEY_CHANNEL_TS, RECDB_QSTRING);
-    cData->channel_ts = str ? (time_t)strtoul(str, NULL, 10) : 0;
+    cData->channel_ts = chanserv_parse_channel_ts(str);
     if((obj = database_get_data(channel, KEY_RENAMED_FROM, RECDB_OBJECT)))
         for(it = dict_first(obj); it; it = iter_next(it))
         {
