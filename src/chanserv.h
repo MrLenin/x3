@@ -72,7 +72,10 @@ enum charOption {
 #define CHANNEL_UNREVIEWED      0x00000400 /* (1 << 10) */
 /* A registration started on a name it could not mark yet (the channel was
  * not on the network): its +R, -R, +R re-mark is sent the first time the
- * channel is marked there.  See chanserv_mark_new_registration(). */
+ * channel is marked there.  See chanserv_mark_new_registration().
+ * An older X3 keeps this bit as it finds it and never pays the debt; if a
+ * build that knows the bit runs again later, it pays it at its link and
+ * clears the channel's metadata then. */
 #define CHANNEL_REMARK_OWED     0x00000800 /* (1 << 11) */
 
 /* Flags with values over 0x20000000 or (1 << 29) will not work

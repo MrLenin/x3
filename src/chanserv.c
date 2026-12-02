@@ -1316,24 +1316,31 @@ chanserv_remark(struct chanNode *channel, chan_mode_t first)
 /* Send `markers' to a channel, whatever X3's copy of its modes says --
  * unless the registration still owes its re-mark (CHANNEL_REMARK_OWED, set
  * by chanserv_mark_new_registration() when the lines could not reach the
- * servers) and it can be delivered now: then the full re-mark goes instead,
- * with every marker, and the debt is cleared.  Every place that marks a
- * registered channel comes through here (chanserv_assert_markers() too),
- * so the first of them that finds the channel on the network -- its first
- * member's join, ChanServ's join creating it at unsuspend, a channel
- * replaced by an older one, a marker put back -- pays the debt;
- * handle_server_link() pays one owed by a channel that existed while X3
- * was away. */
+ * servers).  Then no plain marker is ever sent: the full re-mark goes
+ * instead, with every marker, and the debt is cleared, when it can be
+ * delivered now; otherwise nothing goes, and the channel stays unmarked
+ * until the debt is paid.  (A plain +R would make every server load the
+ * name's stored rows: one sent during the uplink's burst, for instance, is
+ * applied, and the re-mark would come only at the end of the burst.)  Our
+ * copy of the channel's modes then has no marker either, so X3's own BURST
+ * of the channel carries none.  Every place that marks a registered
+ * channel comes through here (chanserv_assert_markers() too), so the first
+ * of them that finds the channel on the network -- its first member's
+ * join, ChanServ's join creating it at unsuspend, a channel replaced by an
+ * older one, any mode change on it (chanserv_markers_changed()) -- pays the
+ * debt; handle_server_link() pays one at the end of the uplink's burst. */
 static void
 chanserv_set_markers(struct chanNode *channel, chan_mode_t markers)
 {
     struct chanData *cData = channel->channel_info;
 
-    if(cData && (cData->flags & CHANNEL_REMARK_OWED)
-       && chanserv_markers_deliverable(channel))
+    if(cData && (cData->flags & CHANNEL_REMARK_OWED))
     {
-        cData->flags &= ~CHANNEL_REMARK_OWED;
-        chanserv_remark(channel, chanserv_marker_modes());
+        if(chanserv_markers_deliverable(channel))
+        {
+            cData->flags &= ~CHANNEL_REMARK_OWED;
+            chanserv_remark(channel, chanserv_marker_modes());
+        }
         return;
     }
     chanserv_announce_markers(channel, markers);
