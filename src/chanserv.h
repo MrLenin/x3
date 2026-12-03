@@ -96,6 +96,7 @@ struct chanData
     time_t 		limitAdjusted;
     time_t              ownerTransfer;
     time_t              channel_ts; /* the channel's timestamp, kept for the registration's life; saved; 0 = not captured */
+    time_t              net_ts; /* the newer timestamp of a BURST X3 has answered (re-dated or adopted); cleared at any end of burst; not saved */
     time_t              markersRestored; /* last chanserv_markers_changed() put-back; not saved */
 
     char		*topic;
@@ -273,5 +274,21 @@ void chanserv_ts_followed(struct chanNode *channel);
 /* Logs (ChanServ's log) that a CREATE younger than our copy found a
  * registered channel empty and the registration keeps its timestamp. */
 void chanserv_ts_kept(struct chanNode *channel, time_t line_ts);
+
+/* What cmd_burst does with a BURST line for a channel X3 already knows. */
+enum chanserv_burst_act {
+    CS_BURST_AS_IS,   /* as always (an older line is followed) */
+    CS_BURST_EQUAL,   /* a further line of a BURST already answered */
+    CS_BURST_ADOPT,   /* the registration takes the line's newer timestamp */
+    CS_BURST_REDATE   /* merged as an equal, then re-dated by one MODE */
+};
+/* Called by cmd_burst before anything of the line is applied: `line_marked'
+ * = the line's mode word holds +R; `own_link' = the channel is one X3 bursts
+ * at its own link (unbursted_channels). */
+enum chanserv_burst_act chanserv_burst_ts(struct chanNode *channel, time_t line_ts, int line_marked, int own_link);
+/* The re-date of CS_BURST_REDATE: one MODE stamped with the registration's
+ * timestamp (which the node holds again), carrying the markers our copy
+ * lacks and ChanServ's op. */
+void chanserv_burst_redate(struct chanNode *channel);
 
 #endif

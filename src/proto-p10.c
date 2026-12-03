@@ -2325,8 +2325,10 @@ static CMD_FUNC(cmd_burst)
     int type = 0;
     char *user, *end, sep;
     char *tstr;
-    time_t in_timestamp;
+    time_t in_timestamp, noted_ts = 0;
     char* parm = NULL;
+    int line_marked = 0, own_link = 0;
+    enum chanserv_burst_act act = CS_BURST_AS_IS;
 
     if (argc < 3)
         return 0;
@@ -2345,6 +2347,9 @@ static CMD_FUNC(cmd_burst)
         case '+': {
             const char *pos;
             int n_modes;
+            /* The mode word only, not its parameters (a key may hold
+             * an R). */
+            line_marked = (strchr(argv[next], 'R') != NULL);
             for (pos=argv[next], n_modes = 1; *pos; pos++)
                 if ((*pos == 'k') || (*pos == 'l') || (*pos == 'A')
                     || (*pos == 'U') || ((type > 7) && (*pos == 'L')))
@@ -2393,18 +2398,39 @@ static CMD_FUNC(cmd_burst)
     }
 
     in_timestamp = atoi(argv[2]);
-    if ((cNode = dict_find(unbursted_channels, argv[1], NULL))) {
+    if ((cNode = dict_find(unbursted_channels, argv[1], NULL)))
+        own_link = 1;
+    else
+        cNode = GetChannel(argv[1]);
+    if (cNode) {
+        /* A registered channel decides here, before anything of the line
+         * is applied, whether a NEWER line is re-dated or adopted. */
+        act = chanserv_burst_ts(cNode, in_timestamp, line_marked, own_link);
+        noted_ts = cNode->timestamp;
+    }
+    if (own_link) {
         /* A channel we burst at our own link takes the uplink's
-         * timestamp, in either direction (for now), and the registration
-         * follows it below: AddChannel() sees the same timestamp and runs
-         * no new-channel hook. */
+         * timestamp, and the registration follows it below: AddChannel()
+         * sees the same timestamp and runs no new-channel hook.  For a
+         * re-date our burst line carries neither +R nor ChanServ's op
+         * (chanserv_burst_ts() took them off our copy). */
         cNode->timestamp = in_timestamp;
         dict_remove(unbursted_channels, cNode->name);
         irc_burst(cNode);
-        cNode = AddChannel(argv[1], in_timestamp, modes, banlist, exemptlist);
+    } else if (act != CS_BURST_AS_IS) {
+        /* Merged as an equal: its modes, bans and members' status are
+         * the network's. */
+        cNode->timestamp = in_timestamp;
+    }
+    cNode = AddChannel(argv[1], in_timestamp, modes, banlist, exemptlist);
+    if (act == CS_BURST_EQUAL || act == CS_BURST_REDATE)
+        cNode->timestamp = noted_ts;
+    if (act == CS_BURST_REDATE)
+        chanserv_burst_redate(cNode);
+    /* After the re-date, which ops ChanServ: before it this would op
+     * ChanServ with a line of its own, stamped with the newer timestamp. */
+    if (own_link)
         chanserv_ts_followed(cNode);
-    } else
-        cNode = AddChannel(argv[1], in_timestamp, modes, banlist, exemptlist);
     cData = cNode->channel_info;
 
     if (!cData) {

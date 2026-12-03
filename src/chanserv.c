@@ -1516,6 +1516,93 @@ chanserv_ts_kept(struct chanNode *channel, time_t line_ts)
                channel->name, (unsigned long)line_ts, (unsigned long)channel->timestamp);
 }
 
+/* A BURST line for a registered channel we know, before any of it is
+ * applied.  A line NEWER than our copy is a channel the network made again
+ * while the registration's own was gone (X3 was away, or the channel
+ * emptied).  We must never answer it with a BURST, JOIN or CREATE stamped
+ * older: every server would wipe the channel.  A server MODE stamped with
+ * the registration's timestamp re-dates it without a wipe -- but a MODE
+ * that changes nothing on a server is not relayed by it, so the stock
+ * server would keep the newer timestamp alone.  A re-date is therefore
+ * sent only when the line it rides carries a change real on every server:
+ * - the marker, when the line has no +R;
+ * - ChanServ's op, at our own link, where we are about to burst ChanServ
+ *   into the channel ourselves: it is burst without op and opped by the
+ *   re-date.
+ * Neither available: the registration takes the newer timestamp (rule 8).
+ * net_ts remembers the line's timestamp until the end of that burst: a
+ * further line of the same BURST carries it again and is merged as an
+ * equal, and handle_join() sends no marker of its own meanwhile. */
+enum chanserv_burst_act
+chanserv_burst_ts(struct chanNode *channel, time_t line_ts, int line_marked, int own_link)
+{
+    struct chanData *cData;
+    struct modeNode *mn = NULL;
+    int cs_op;
+
+    if(!channel || !(cData = channel->channel_info) || !cData->channel_ts
+       || line_ts <= channel->timestamp)
+        return CS_BURST_AS_IS;
+    if(line_ts == cData->net_ts)
+        return CS_BURST_EQUAL;
+    /* ChanServ's op is a change we can make only where we burst ChanServ
+     * ourselves, and only where chanserv_burst_redate() gives it back. */
+    if(own_link && chanserv && !IsSuspended(cData))
+        mn = GetUserMode(channel, chanserv);
+    cs_op = (mn != NULL);
+    if(line_marked && !cs_op)
+    {
+        log_module(CS_LOG, LOG_INFO, "Channel %s: a BURST at %lu, newer than the registration's timestamp %lu, carries +R and no change of ours can re-date it: taking %lu.",
+                   channel->name, (unsigned long)line_ts, (unsigned long)cData->channel_ts, (unsigned long)line_ts);
+        chanserv_set_channel_ts(cData, line_ts);
+        cData->net_ts = line_ts;
+        return CS_BURST_ADOPT;
+    }
+    log_module(CS_LOG, LOG_INFO, "Channel %s: a BURST at %lu, newer than the registration's timestamp %lu: merging it, then re-dating the channel to %lu by one MODE (%s).",
+               channel->name, (unsigned long)line_ts, (unsigned long)cData->channel_ts,
+               (unsigned long)cData->channel_ts, line_marked ? "ChanServ's op" : (cs_op ? "+R and ChanServ's op" : "+R"));
+    cData->net_ts = line_ts;
+    channel->modes &= ~(chan_mode_t)MODE_REGISTERED;
+    if(cs_op)
+        mn->modes &= ~MODE_CHANOP;
+    return CS_BURST_REDATE;
+}
+
+/* CS_BURST_REDATE, once the line is merged and our copy holds the
+ * registration's timestamp again: one MODE, stamped with it, with the
+ * markers our copy lacks and ChanServ's op.  Sent from the server, since
+ * ChanServ is not opped in our copy here.  It never takes anybody's status
+ * away: a server judges the members by their status before the MODE. */
+void
+chanserv_burst_redate(struct chanNode *channel)
+{
+    struct chanData *cData;
+    struct modeNode *mn;
+    struct mod_chanmode change;
+
+    if(!channel || !(cData = channel->channel_info))
+        return;
+    mod_chanmode_init(&change);
+    change.modes_set = chanserv_marker_modes() & ~channel->modes;
+    if(chanserv && !IsSuspended(cData)
+       && (mn = GetUserMode(channel, chanserv)) && !(mn->modes & MODE_CHANOP))
+    {
+        change.argc = 1;
+        change.args[0].mode = MODE_CHANOP;
+        change.args[0].u.member = mn;
+    }
+    if(!change.modes_set && !change.argc)
+    {
+        /* chanserv_burst_ts() chose a re-date only with a change to carry
+         * it; nothing is left (the line set the marker and ChanServ is
+         * opped already). */
+        log_module(CS_LOG, LOG_WARNING, "Channel %s: no change left to carry the re-date to %lu.",
+                   channel->name, (unsigned long)channel->timestamp);
+        return;
+    }
+    mod_chanmode_announce(chanserv, channel, &change);
+}
+
 static struct userData*
 add_channel_user(struct chanData *channel, struct handle_info *handle, unsigned short access_level, time_t seen, const char *info, time_t accessexpiry)
 {
@@ -9164,11 +9251,20 @@ handle_join(struct modeNode *mNode, UNUSED_ARG(void *extra))
      * does X3 burst a channel it has no member of, so what database load
      * set on our copy never reached the ircd.  The first member therefore
      * gets the markers sent regardless; an ircd that already has them
-     * drops the change. */
-    if(channel->members.used == 1)
-        chanserv_set_markers(channel, chanserv_marker_modes());
-    else
-        chanserv_assert_markers(channel);
+     * drops the change.
+     *
+     * Not while a BURST we answered is still going (net_ts): the re-date
+     * MODE was the marker, and an adopted channel is sent none -- a marker
+     * stamped with the old timestamp would re-date the stock server alone,
+     * which has the marker already and does not relay a MODE that changes
+     * nothing. */
+    if(!channel->channel_info->net_ts)
+    {
+        if(channel->members.used == 1)
+            chanserv_set_markers(channel, chanserv_marker_modes());
+        else
+            chanserv_assert_markers(channel);
+    }
 
     if(IsSuspended(channel->channel_info))
         return 0;
@@ -9843,6 +9939,9 @@ handle_server_link(struct server *server, UNUSED_ARG(void *extra))
 
     for(cData = channelList; cData; cData = cData->next)
     {
+        /* A burst has ended: a later line at the timestamp we answered is
+         * no longer part of it. */
+        cData->net_ts = 0;
         /* A registration saved without the key (an older X3, or a write a
          * crash lost) takes the channel's timestamp now; so does one whose
          * channel holds another timestamp now (the uplink's burst set it,
@@ -10275,13 +10374,18 @@ chanserv_channel_read(const char *key, struct record_data *hir)
     char *str, *argv[10];
     dict_iterator_t it;
     unsigned int argc;
+    time_t channel_ts;
 
     channel = hir->d.object;
 
+    /* The node is created with the registration's timestamp: a channel
+     * absent at our link is burst with it (cmd_eob), and one that exists
+     * is compared with it (chanserv_burst_ts()). */
+    channel_ts = chanserv_parse_channel_ts(database_get_data(channel, KEY_CHANNEL_TS, RECDB_QSTRING));
     str = database_get_data(channel, KEY_REGISTRAR, RECDB_QSTRING);
     if(!str)
         str = "<unknown>";
-    cNode = AddChannel(key, now, NULL, NULL, NULL);
+    cNode = AddChannel(key, channel_ts ? channel_ts : now, NULL, NULL, NULL);
     if(!cNode)
     {
         log_module(CS_LOG, LOG_ERROR, "Unable to create registered channel %s.", key);
@@ -10414,9 +10518,7 @@ chanserv_channel_read(const char *key, struct record_data *hir)
     cData->visited = str ? (time_t)strtoul(str, NULL, 0) : now;
     str = database_get_data(channel, KEY_OWNER_TRANSFER, RECDB_QSTRING);
     cData->ownerTransfer = str ? (time_t)strtoul(str, NULL, 0) : 0;
-    /* Into the field only: the node above is still created with `now`. */
-    str = database_get_data(channel, KEY_CHANNEL_TS, RECDB_QSTRING);
-    cData->channel_ts = chanserv_parse_channel_ts(str);
+    cData->channel_ts = channel_ts;
     if((obj = database_get_data(channel, KEY_RENAMED_FROM, RECDB_OBJECT)))
         for(it = dict_first(obj); it; it = iter_next(it))
         {
