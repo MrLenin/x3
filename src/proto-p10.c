@@ -937,10 +937,10 @@ irc_burst(struct chanNode *chan)
     struct modeNode *mn;
     struct banNode *bn;
     struct exemptNode *en;
-    long last_mode=-1;
+    long last_mode=-1, status;
     unsigned int first_ban;
     unsigned int first_exempt;
-    unsigned int n;
+    unsigned int n, pass, emitted;
 
     base_len = sprintf(burst_line, "%s " P10_BURST " %s " FMT_TIME_T " ",
                        self->numeric, chan->name, chan->timestamp);
@@ -951,30 +951,41 @@ irc_burst(struct chanNode *chan)
 
     if(chan->members.used < 1)
         return; /* dont burst empty channels (created by discrims) */
-    /* dump the users */
-    for (n=0; n<chan->members.used; n++) {
-        mn = chan->members.list[n];
-        if (pos > 500) {
-            burst_line[pos-1] = 0; /* -1 to back up over the space or comma */
-            putsock("%s", burst_line);
-            pos = base_len;
-            last_mode = -1;
-        }
+    /* dump the users.  In P10 a member without a ":" suffix holds the
+     * status of the member before it on the same line (a receiver starts
+     * each BURST line with no status), and there is no suffix that means
+     * "no status".  So members without status go first, each group in
+     * list order: once a member with status is written, every member
+     * after it on that line has one too.  A line split resets last_mode,
+     * so the first member of a new line that has a status states it. */
+    for (pass = emitted = 0; pass < 2; pass++) {
+        for (n=0; n<chan->members.used; n++) {
+            mn = chan->members.list[n];
+            status = mn->modes & (MODE_CHANOP | MODE_HALFOP | MODE_VOICE);
+            if ((pass == 0) != (status == 0))
+                continue;
+            if (pos > 500) {
+                burst_line[pos-1] = 0; /* -1 to back up over the space or comma */
+                putsock("%s", burst_line);
+                pos = base_len;
+                last_mode = -1;
+            }
 
-        memcpy(burst_line+pos, mn->user->numeric, strlen(mn->user->numeric));
-        pos += strlen(mn->user->numeric);
-        if (mn->modes && (mn->modes != last_mode)) {
-            last_mode = mn->modes;
-            burst_line[pos++] = ':';
-            if (last_mode & MODE_CHANOP)
-                burst_line[pos++] = 'o';
-            if (last_mode & MODE_HALFOP)
-                burst_line[pos++] = 'h';
-            if (last_mode & MODE_VOICE)
-                burst_line[pos++] = 'v';
+            memcpy(burst_line+pos, mn->user->numeric, strlen(mn->user->numeric));
+            pos += strlen(mn->user->numeric);
+            if (status && (status != last_mode)) {
+                last_mode = status;
+                burst_line[pos++] = ':';
+                if (last_mode & MODE_CHANOP)
+                    burst_line[pos++] = 'o';
+                if (last_mode & MODE_HALFOP)
+                    burst_line[pos++] = 'h';
+                if (last_mode & MODE_VOICE)
+                    burst_line[pos++] = 'v';
+            }
+            if (++emitted < chan->members.used)
+                burst_line[pos++] = ',';
         }
-        if ((n+1)<chan->members.used)
-            burst_line[pos++] = ',';
     }
 
     if (len > 0 && (chan->banlist.used > 0 || chan->exemptlist.used > 0))
