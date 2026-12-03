@@ -106,6 +106,7 @@ struct chanData
     unsigned int        maxsetinfo;
     unsigned int	flags : 30;
     unsigned int        may_opchan : 1;
+    unsigned int        status_owed : 1; /* an older channel replaced ours; see chanserv_ts_lost(); not saved */
     unsigned int        max;
     unsigned int        last_refresh;
     unsigned int        last_resync;
@@ -265,5 +266,6 @@ int check_bans(struct userNode *user, const char *channel);
 int trace_check_bans(struct userNode *user, struct chanNode *chan);
 
 void chanserv_markers_changed(struct chanNode *channel, const char *source);
+void chanserv_ts_lost(struct chanNode *channel);
 
 #endif

@@ -9016,6 +9016,49 @@ channel_user_is_exempt(struct userNode *user, struct chanNode *channel)
 }
 
 
+/* The op/halfop/voice bits user gets on joining channel (registered, not
+ * suspended): the channel-wide automode, and the one uData (the user's
+ * access in it, or NULL) gives.  Nothing is applied here. */
+static long
+chanserv_join_modes(struct chanNode *channel, struct userNode *user, struct userData *uData)
+{
+    struct chanData *cData = channel->channel_info;
+    long modes = 0;
+
+    /* Give automodes exept during join-floods */
+    if(!channel->join_flooded)
+    {
+        if(cData->chOpts[chAutomode] == 'v')
+            modes |= MODE_VOICE;
+        else if(cData->chOpts[chAutomode] == 'h')
+            modes |= MODE_HALFOP;
+        else if(cData->chOpts[chAutomode] == 'o')
+            modes |= MODE_CHANOP;
+    }
+
+    if(user->handle_info)
+    {
+        if(uData && !IsUserSuspended(uData))
+        {
+            /* non users getting automodes are handled above. */
+            if(IsUserAutoOp(uData) && cData->chOpts[chAutomode] != 'n')
+            {
+                /* just op everyone with access */
+                if(uData->access >= UL_PEON && cData->chOpts[chAutomode] == 'l')
+                    modes |= MODE_VOICE;
+                /* or do their access level */
+                else if(uData->access >= UL_OP )
+                    modes |= MODE_CHANOP;
+                else if(uData->access >= UL_HALFOP )
+                    modes |= MODE_HALFOP;
+                else if(uData->access >= UL_PEON && cData->chOpts[chAutomode] != 'm')
+                    modes |= MODE_VOICE;
+            }
+        }
+    }
+    return modes;
+}
+
 /* Welcome to my worst nightmare. Warning: Read (or modify)
    the code below at your own risk. */
 static int
@@ -9174,16 +9217,7 @@ handle_join(struct modeNode *mNode, UNUSED_ARG(void *extra))
         timeq_add(now + chanserv_conf.adjust_delay, chanserv_adjust_limit, cData);
     }
 
-    /* Give automodes exept during join-floods */
-    if(!channel->join_flooded)
-    {
-        if(cData->chOpts[chAutomode] == 'v')
-            modes |= MODE_VOICE;
-        else if(cData->chOpts[chAutomode] == 'h')
-            modes |= MODE_HALFOP;
-        else if(cData->chOpts[chAutomode] == 'o')
-            modes |= MODE_CHANOP;
-    }
+    modes = chanserv_join_modes(channel, user, uData);
 
     greeting = cData->greeting;
     if(user->handle_info)
@@ -9206,20 +9240,6 @@ handle_join(struct modeNode *mNode, UNUSED_ARG(void *extra))
 /*        uData = GetTrueChannelAccess(cData, handle); */
         if(uData && !IsUserSuspended(uData))
         {
-            /* non users getting automodes are handled above. */
-            if(IsUserAutoOp(uData) && cData->chOpts[chAutomode] != 'n')
-            {
-                /* just op everyone with access */
-                if(uData->access >= UL_PEON && cData->chOpts[chAutomode] == 'l')
-                    modes |= MODE_VOICE;
-                /* or do their access level */
-                else if(uData->access >= UL_OP )
-                    modes |= MODE_CHANOP;
-                else if(uData->access >= UL_HALFOP )
-                    modes |= MODE_HALFOP;
-                else if(uData->access >= UL_PEON && cData->chOpts[chAutomode] != 'm')
-                    modes |= MODE_VOICE;
-            }
             if(uData->access >= UL_PRESENT)
                 cData->visited = now;
             if(cData->user_greeting)
@@ -9730,13 +9750,84 @@ handle_unreg(UNUSED_ARG(struct userNode *user), struct handle_info *handle, UNUS
     }
 }
 
-static int 
-handle_server_link(UNUSED_ARG(struct server *server), UNUSED_ARG(void *extra))
+/* An older channel of the same name replaced channel in a netjoin (cmd_burst,
+ * not during X3's own link): every server deopped everybody in it, and
+ * wipeout_channel() marked who had a status.  A registered channel is owed
+ * their automodes at the linking server's end of burst. */
+void
+chanserv_ts_lost(struct chanNode *channel)
+{
+    struct chanData *cData = channel->channel_info;
+
+    if(!cData || IsSuspended(cData))
+        return;
+    cData->status_owed = 1;
+    log_module(CS_LOG, LOG_INFO, "%s lost to an older channel of the same name (timestamp now "FMT_TIME_T"); its members' automodes are owed at the end of the burst.",
+               channel->name, channel->timestamp);
+}
+
+/* Give the members who lost their status in a timestamp loss what a join
+ * gives them -- only those still without status, and none of X3's own bots
+ * -- in one change, stamped with the channel's current (the winning, older)
+ * timestamp; then forget the marks. */
+static void
+chanserv_restore_status(struct chanData *cData)
+{
+    struct chanNode *channel = cData->channel;
+    struct mod_chanmode *change = NULL;
+    unsigned int ii, argc = 0;
+
+    if(!IsSuspended(cData) && channel->members.used)
+    {
+        change = mod_chanmode_alloc(channel->members.used);
+        for(ii = 0; ii < channel->members.used; ++ii)
+        {
+            struct modeNode *mn = channel->members.list[ii];
+            struct userData *uData = NULL;
+            long modes;
+
+            if(!mn->lost_status
+               || (mn->modes & (MODE_CHANOP | MODE_HALFOP | MODE_VOICE))
+               || (IsService(mn->user) && IsLocal(mn->user)))
+                continue;
+            if(mn->user->handle_info)
+                uData = GetTrueChannelAccess(cData, mn->user->handle_info);
+            if(!(modes = chanserv_join_modes(channel, mn->user, uData)))
+                continue;
+            change->args[argc].mode = modes;
+            change->args[argc].u.member = mn;
+            argc++;
+        }
+        change->argc = argc;
+        if(argc)
+        {
+            log_module(CS_LOG, LOG_INFO, "Giving %u member(s) of %s their automodes back after a timestamp loss (timestamp "FMT_TIME_T").",
+                       argc, channel->name, channel->timestamp);
+            mod_chanmode_announce(chanserv, channel, change);
+        }
+        mod_chanmode_free(change);
+    }
+    for(ii = 0; ii < channel->members.used; ++ii)
+        channel->members.list[ii]->lost_status = 0;
+    cData->status_owed = 0;
+}
+
+static int
+handle_server_link(struct server *server, UNUSED_ARG(void *extra))
 {
     struct chanData *cData;
 
     for(cData = channelList; cData; cData = cData->next)
     {
+        /* At our own link's end of burst nothing is given back: X3's link
+         * re-ops nobody (chanserv_ts_lost() is not called during it). */
+        if(cData->status_owed)
+        {
+            if(server == self->uplink)
+                cData->status_owed = 0;
+            else
+                chanserv_restore_status(cData);
+        }
         if(!IsSuspended(cData))
             cData->may_opchan = 1;
         if((cData->flags & CHANNEL_DYNAMIC_LIMIT)

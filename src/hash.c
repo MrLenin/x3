@@ -545,6 +545,7 @@ wipeout_channel(struct chanNode *cNode, time_t new_time, char **modes, unsigned 
     char orig_apass[KEYLEN+1];
     char orig_upass[KEYLEN+1];
     unsigned int nn, argc;
+    struct mod_chanmode *change;
 
     /* nuke old topic */
     cNode->topic[0] = '\0';
@@ -581,9 +582,8 @@ wipeout_channel(struct chanNode *cNode, time_t new_time, char **modes, unsigned 
             argc++;
     }
 
+    change = NULL;
     if (argc) {
-        struct mod_chanmode *change;
-
         change = mod_chanmode_alloc(argc);
         change->modes_clear = 0;
         change->modes_set = orig_modes;
@@ -600,7 +600,23 @@ wipeout_channel(struct chanNode *cNode, time_t new_time, char **modes, unsigned 
             }
         }
         assert(argc == change->argc);
-        change->args[0].u.member->modes &= ~MODE_CHANOP;
+    }
+
+    /* Every server deopped everybody in the channel: so does our copy.
+     * Whoever had a status here and is not one of our own bots (reopped
+     * below) is marked, which overwrites the marks of an earlier wipe;
+     * ChanServ gives them their automode back at the end of the burst
+     * (chanserv_ts_lost()). */
+    for (nn = 0; nn < cNode->members.used; ++nn) {
+        struct modeNode *mn = cNode->members.list[nn];
+        mn->lost_status = (mn->modes & (MODE_CHANOP | MODE_HALFOP | MODE_VOICE))
+            && !(IsService(mn->user) && IsLocal(mn->user));
+        mn->modes &= ~(MODE_CHANOP | MODE_HALFOP | MODE_VOICE);
+    }
+
+    if (change) {
+        /* No bot holds op in our copy now (the announce applies the reop);
+         * the line carries the channel's new, older timestamp. */
         mod_chanmode_announce(change->args[0].u.member->user, cNode, change);
         mod_chanmode_free(change);
     }
@@ -832,6 +848,7 @@ AddChannelUser_impl(struct userNode *user, struct chanNode* channel, int run_hoo
 	mNode->modes = 0;
         mNode->oplevel = -1;
         mNode->idle_since = now;
+        mNode->lost_status = 0;
 
 	/* Add modeNode to channel and to user.
          * We have to do this before calling join funcs in case the

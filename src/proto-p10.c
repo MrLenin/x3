@@ -2216,6 +2216,7 @@ static CMD_FUNC(cmd_burst)
     long mode;
     int oplevel = -1;
     int type = 0;
+    int existed;
     char *user, *end, sep;
     char *tstr;
     time_t in_timestamp;
@@ -2291,8 +2292,13 @@ static CMD_FUNC(cmd_burst)
         dict_remove(unbursted_channels, cNode->name);
         irc_burst(cNode);
     }
+    existed = GetChannel(argv[1]) != NULL;
     cNode = AddChannel(argv[1], in_timestamp, modes, banlist, exemptlist);
     cData = cNode->channel_info;
+    /* An older channel of the same name replaced ours: every server deopped
+     * everybody in it.  Not during our own link, which re-ops nobody. */
+    if (existed && rel_age > 0 && !self->burst)
+        chanserv_ts_lost(cNode);
 
     if (!cData) {
         if (cNode->modes & (MODE_REGISTERED | MODE_PERSIST)) {

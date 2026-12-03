@@ -337,6 +337,11 @@ struct modeNode {
     long modes;
     short oplevel;
     time_t idle_since;
+    /* Had op, halfop or voice when an older channel of the same name
+     * replaced this one (wipeout_channel()), which deopped everyone; not
+     * set for X3's own bots.  ChanServ gives these members their automode
+     * back at the linking server's end of burst. */
+    unsigned int lost_status : 1;
 };
 
 #define SERVERNAMEMAX 64
