@@ -10041,8 +10041,10 @@ chanserv_burst_marks_clear(struct chanData *cData)
  * re-dated that BURST lines reached: if no member on those lines carried
  * a status, the server that sent them held the newer channel and lost to
  * the re-dated one, deopping its members (see chanserv_redated()).  Every
- * member those lines added that holds no status now, and is not a
- * service, gets what a join gives it (chanserv_join_modes()), in ONE
+ * member those lines added that holds no status now, and is not one of
+ * X3's own bots (IsService and IsLocal, as for a join: a remote service
+ * user is judged like anyone else), gets what a join gives it
+ * (chanserv_join_modes()), in ONE
  * change -- mod_chanmode_announce() puts at most six to a MODE line --
  * stamped with the channel's current timestamp.  Nobody's status is taken
  * away.  Not for a suspended registration (ChanServ is out of the
@@ -10072,7 +10074,7 @@ chanserv_redate_status(struct chanData *cData)
 
             if(!mn->burst_arrival
                || (mn->modes & (MODE_CHANOP | MODE_HALFOP | MODE_VOICE))
-               || IsService(mn->user))
+               || (IsService(mn->user) && IsLocal(mn->user)))
                 continue;
             if(mn->user->handle_info)
                 uData = GetTrueChannelAccess(cData, mn->user->handle_info);
