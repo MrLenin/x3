@@ -426,6 +426,12 @@ typedef int (*server_link_func_t) (struct server *server, void *extra);
 void reg_server_link_func(server_link_func_t handler, void *extra);
 void call_server_link_funcs(struct server *server);
 
+/* A server is being removed (DelServer: a SQUIT, or our own uplink lost),
+ * after its users and its children have gone. */
+typedef void (*server_del_func_t) (struct server *server, void *extra);
+void reg_server_del_func(server_del_func_t handler, void *extra);
+void call_server_del_funcs(struct server *server);
+
 typedef void (*sasl_input_func_t) (struct server* source ,const char *identifier, const char *subcmd, const char *data, const char *ext, void *extra);
 void reg_sasl_input_func(sasl_input_func_t handler, void *extra);
 void call_sasl_input_func(struct server* source ,const char *identifier, const char *subcmd, const char *data, const char *ext);

@@ -3821,6 +3821,8 @@ void DelServer(struct server* serv, int announce, const char *message)
         if (serv->users[i])
             DelUser(serv->users[i], NULL, false, "server delinked");
 
+    call_server_del_funcs(serv);
+
     /* delete server */
     if (serv->uplink)
         serverList_remove(&serv->uplink->children, serv);

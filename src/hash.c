@@ -97,6 +97,37 @@ call_server_link_funcs(struct server *server)
     }
 }
 
+static server_del_func_t *sdf_list;
+static void **sdf_list_extra;
+static unsigned int sdf_size = 0, sdf_used = 0;
+
+void
+reg_server_del_func(server_del_func_t handler, void *extra)
+{
+    if (sdf_used == sdf_size) {
+        if (sdf_size) {
+            sdf_size <<= 1;
+            sdf_list = realloc(sdf_list, sdf_size*sizeof(server_del_func_t));
+            sdf_list_extra = realloc(sdf_list_extra, sdf_size*sizeof(void*));
+        } else {
+            sdf_size = 8;
+            sdf_list = malloc(sdf_size*sizeof(server_del_func_t));
+            sdf_list_extra = malloc(sdf_size*sizeof(void*));
+        }
+    }
+    sdf_list[sdf_used] = handler;
+    sdf_list_extra[sdf_used++] = extra;
+}
+
+void
+call_server_del_funcs(struct server *server)
+{
+    unsigned int i;
+
+    for (i = 0; i < sdf_used; ++i)
+        sdf_list[i](server, sdf_list_extra[i]);
+}
+
 struct server*
 GetServerH(const char *name)
 {
@@ -1186,6 +1217,8 @@ hash_cleanup(UNUSED_ARG(void *extra))
 
     free(slf_list);
     free(slf_list_extra);
+    free(sdf_list);
+    free(sdf_list_extra);
     free_hook_func_list(&nuf_list);
     free(ncf2_list);
     free(ncf2_list_extra);

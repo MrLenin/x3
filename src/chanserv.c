@@ -1570,9 +1570,14 @@ chanserv_burst_ts(struct chanNode *channel, time_t line_ts, int line_marked, int
 
 /* CS_BURST_REDATE, once the line is merged and our copy holds the
  * registration's timestamp again: one MODE, stamped with it, with the
- * markers our copy lacks and ChanServ's op.  Sent from the server, since
- * ChanServ is not opped in our copy here.  It never takes anybody's status
- * away: a server judges the members by their status before the MODE. */
+ * markers our copy lacks and ChanServ's op.  ChanServ is not opped in our
+ * copy here, so the MODE comes from our server -- or, with off_channel
+ * set, from ChanServ (mod_chanmode_announce() treats it as a chanop
+ * then); a server takes its timestamp either way, as it arrives over a
+ * server link.  It never takes anybody's status away: a server judges the
+ * members by their status before the MODE.  With no change left to carry
+ * it, the registration takes the network's timestamp instead (as
+ * chanserv_burst_ts() does when it adopts). */
 void
 chanserv_burst_redate(struct chanNode *channel)
 {
@@ -1595,9 +1600,16 @@ chanserv_burst_redate(struct chanNode *channel)
     {
         /* chanserv_burst_ts() chose a re-date only with a change to carry
          * it; nothing is left (the line set the marker and ChanServ is
-         * opped already). */
-        log_module(CS_LOG, LOG_WARNING, "Channel %s: no change left to carry the re-date to %lu.",
-                   channel->name, (unsigned long)channel->timestamp);
+         * opped already).  A MODE would change nothing on the stock server
+         * and stop there: take the network's timestamp, as an adopt does,
+         * and leave our copy at it. */
+        log_module(CS_LOG, LOG_INFO, "Channel %s: no change left to carry the re-date to %lu: taking the BURST's %lu.",
+                   channel->name, (unsigned long)cData->channel_ts, (unsigned long)cData->net_ts);
+        if(cData->net_ts > 0)
+        {
+            channel->timestamp = cData->net_ts;
+            chanserv_set_channel_ts(cData, cData->net_ts);
+        }
         return;
     }
     mod_chanmode_announce(chanserv, channel, &change);
@@ -9665,6 +9677,11 @@ handle_part(struct modeNode *mn, UNUSED_ARG(const char *reason), UNUSED_ARG(void
     struct userData *uData;
 
     cData = mn->channel->channel_info;
+    /* The channel has emptied: its next first member is a new channel,
+     * whose marker is not the answered burst's (a registered node is
+     * never deleted, so this is where it ends). */
+    if(cData && !mn->channel->members.used)
+        cData->net_ts = 0;
     if(!cData || IsSuspended(cData) || IsLocal(mn->user))
         return;
 
@@ -9929,7 +9946,19 @@ handle_unreg(UNUSED_ARG(struct userNode *user), struct handle_info *handle, UNUS
     }
 }
 
-static int 
+/* A server is gone: a burst it had not ended is over, and a later line at
+ * the timestamp we answered is no longer part of it (net_ts is otherwise
+ * cleared only at an end of burst). */
+static void
+handle_server_del(UNUSED_ARG(struct server *server), UNUSED_ARG(void *extra))
+{
+    struct chanData *cData;
+
+    for(cData = channelList; cData; cData = cData->next)
+        cData->net_ts = 0;
+}
+
+static int
 handle_server_link(struct server *server, UNUSED_ARG(void *extra))
 {
     struct chanData *cData;
@@ -10997,6 +11026,7 @@ init_chanserv(const char *nick)
 
     if (nick) {
         reg_server_link_func(handle_server_link, NULL);
+        reg_server_del_func(handle_server_del, NULL);
         reg_new_channel_func(handle_new_channel, NULL);
         reg_join_func(handle_join, NULL);
         reg_part_func(handle_part, NULL);
