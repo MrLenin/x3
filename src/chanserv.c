@@ -10000,16 +10000,27 @@ handle_unreg(UNUSED_ARG(struct userNode *user), struct handle_info *handle, UNUS
     }
 }
 
-/* A server is gone: a burst it had not ended is over, and a later line at
- * the timestamp we answered is no longer part of it (net_ts is otherwise
- * cleared only at an end of burst). */
+static void chanserv_burst_marks_clear(struct chanData *cData);
+
+/* A server is gone (its users already removed): a burst it had not ended
+ * is over.  A later line at the timestamp we answered is no longer part of
+ * it (net_ts), and its BURST lines are not judged at a later end of burst:
+ * every registration's chanserv_burst_line() marks and burst_arrival are
+ * forgotten, or a status one of its lines carried would stop the sweep
+ * for the next server that ends its burst (chanserv_redate_status()).
+ * Every registration, as the marks are per channel, not per server: a
+ * burst under way elsewhere loses its marks too, which errs toward doing
+ * nothing.  Both are otherwise cleared only at an end of burst. */
 static void
 handle_server_del(UNUSED_ARG(struct server *server), UNUSED_ARG(void *extra))
 {
     struct chanData *cData;
 
     for(cData = channelList; cData; cData = cData->next)
+    {
         cData->net_ts = 0;
+        chanserv_burst_marks_clear(cData);
+    }
 }
 
 /* Forget a registration's chanserv_burst_line() marks and its members'
