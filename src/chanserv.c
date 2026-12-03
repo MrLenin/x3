@@ -10010,7 +10010,8 @@ static void chanserv_burst_marks_clear(struct chanData *cData);
  * for the next server that ends its burst (chanserv_redate_status()).
  * Every registration, as the marks are per channel, not per server: a
  * burst under way elsewhere loses its marks too, which errs toward doing
- * nothing.  Both are otherwise cleared only at an end of burst. */
+ * nothing.  The marks are otherwise cleared only at an end of burst;
+ * net_ts also when the channel empties (handle_part()). */
 static void
 handle_server_del(UNUSED_ARG(struct server *server), UNUSED_ARG(void *extra))
 {
