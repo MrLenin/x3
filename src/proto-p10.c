@@ -1718,6 +1718,11 @@ join_helper(struct chanNode *chan, void *data)
         } else if (cd->when > chan->timestamp && !chan->members.used) {
             if (cd->create) {
                 chanserv_ts_kept(chan, cd->when);
+                /* handle_join()'s marker, stamped with the registration's
+                 * timestamp, re-dates the channel -- unless a BURST we
+                 * answered is still going (it sends none then). */
+                if (!chan->channel_info->net_ts)
+                    chanserv_redated(chan);
             } else {
                 log_module(MAIN_LOG, LOG_INFO, "JOIN %s at %lu as its first member: taking it (was %lu).",
                            chan->name, (unsigned long)cd->when, (unsigned long)chan->timestamp);
@@ -2338,7 +2343,7 @@ static CMD_FUNC(cmd_burst)
     char *tstr;
     time_t in_timestamp, noted_ts = 0;
     char* parm = NULL;
-    int line_marked = 0, own_link = 0;
+    int line_marked = 0, own_link = 0, track = 0, any_status = 0, added;
     enum chanserv_burst_act act = CS_BURST_AS_IS;
 
     if (argc < 3)
@@ -2463,6 +2468,14 @@ static CMD_FUNC(cmd_burst)
         }
     }
 
+    /* A registered channel X3 has re-dated: a server that held the newer
+     * channel and links now lost to it, and the line cannot show it (the
+     * loser's members come without status).  The members the line adds are
+     * marked, and whether any member on it carried a status is noted, for
+     * ChanServ to judge at the end of burst (chanserv_burst_line()).  Not
+     * during our own link. */
+    track = !self->burst && cData && cData->redated_at;
+
     /* Burst channel members in now. */
     for (user = members, sep = *members, mode = 0; sep; user = end) {
         for (end = user + 3; isalnum(*end) || *end == '[' || *end == ']'; end++) ;
@@ -2489,6 +2502,10 @@ static CMD_FUNC(cmd_burst)
                 } else
                     break;
             }
+            /* As the line carries it, before a losing line's status is
+             * dropped below. */
+            if (mode & (MODE_CHANOP | MODE_HALFOP | MODE_VOICE))
+                any_status = 1;
             if (rel_age < 0)
                 mode = 0;
         }
@@ -2496,11 +2513,16 @@ static CMD_FUNC(cmd_burst)
             res = 0;
             continue;
         }
+        added = !GetUserMode(cNode, un);
         if ((mNode = AddChannelUser(un, cNode))) {
             mNode->modes = mode;
             mNode->oplevel = oplevel;
+            if (track && added)
+                mNode->burst_arrival = 1;
         }
     }
+    if (track)
+        chanserv_burst_line(cNode, any_status);
 
     return res;
 }

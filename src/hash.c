@@ -861,6 +861,7 @@ AddChannelUser_impl(struct userNode *user, struct chanNode* channel, int run_hoo
 	mNode->channel = channel;
 	mNode->user = user;
 	mNode->modes = 0;
+        mNode->burst_arrival = 0;
         mNode->oplevel = -1;
         mNode->idle_since = now;
 

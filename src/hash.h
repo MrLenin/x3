@@ -335,6 +335,10 @@ struct modeNode {
     struct chanNode *channel;
     struct userNode *user;
     long modes;
+    /* Added to a registered channel X3 has re-dated by a BURST line (not
+     * during X3's own link; cmd_burst()).  ChanServ judges and clears it at
+     * the next end of burst (chanserv_redate_status()). */
+    unsigned int burst_arrival : 1;
     short oplevel;
     time_t idle_since;
 };

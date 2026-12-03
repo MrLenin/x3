@@ -1613,6 +1613,40 @@ chanserv_burst_redate(struct chanNode *channel)
         return;
     }
     mod_chanmode_announce(chanserv, channel, &change);
+    chanserv_redated(channel);
+}
+
+/* X3 has just sent a MODE that re-dates a registered channel to the
+ * registration's timestamp: chanserv_burst_redate(), and handle_join()'s
+ * marker after a CREATE newer than the registration (join_helper()).  A
+ * server that held the newer channel and links after this loses to the
+ * re-dated one: it deops its own members there and tells nobody, and its
+ * BURST reaches us with the winning timestamp and its members without
+ * status -- the same line as any netjoin of members without status.  Only
+ * for a channel re-dated since X3 started is such a line read as that loss
+ * (chanserv_burst_line(), chanserv_redate_status()). */
+void
+chanserv_redated(struct chanNode *channel)
+{
+    if(!channel || !channel->channel_info)
+        return;
+    channel->channel_info->redated_at = now;
+}
+
+/* A BURST line has brought members (marked burst_arrival) into a
+ * registered channel X3 has re-dated; `any_status' = some member on the
+ * line carried op, halfop or voice.  The lines of one end of burst are
+ * judged together: the marks are per channel, not per server. */
+void
+chanserv_burst_line(struct chanNode *channel, int any_status)
+{
+    struct chanData *cData;
+
+    if(!channel || !(cData = channel->channel_info) || !cData->redated_at)
+        return;
+    cData->burst_seen = 1;
+    if(any_status)
+        cData->burst_status = 1;
 }
 
 static struct userData*
@@ -9218,6 +9252,49 @@ channel_user_is_exempt(struct userNode *user, struct chanNode *channel)
 }
 
 
+/* The op/halfop/voice bits user gets on joining channel (registered, not
+ * suspended): the channel-wide automode, and the one uData (the user's
+ * access in it, or NULL) gives.  Nothing is applied here. */
+static long
+chanserv_join_modes(struct chanNode *channel, struct userNode *user, struct userData *uData)
+{
+    struct chanData *cData = channel->channel_info;
+    long modes = 0;
+
+    /* Give automodes exept during join-floods */
+    if(!channel->join_flooded)
+    {
+        if(cData->chOpts[chAutomode] == 'v')
+            modes |= MODE_VOICE;
+        else if(cData->chOpts[chAutomode] == 'h')
+            modes |= MODE_HALFOP;
+        else if(cData->chOpts[chAutomode] == 'o')
+            modes |= MODE_CHANOP;
+    }
+
+    if(user->handle_info)
+    {
+        if(uData && !IsUserSuspended(uData))
+        {
+            /* non users getting automodes are handled above. */
+            if(IsUserAutoOp(uData) && cData->chOpts[chAutomode] != 'n')
+            {
+                /* just op everyone with access */
+                if(uData->access >= UL_PEON && cData->chOpts[chAutomode] == 'l')
+                    modes |= MODE_VOICE;
+                /* or do their access level */
+                else if(uData->access >= UL_OP )
+                    modes |= MODE_CHANOP;
+                else if(uData->access >= UL_HALFOP )
+                    modes |= MODE_HALFOP;
+                else if(uData->access >= UL_PEON && cData->chOpts[chAutomode] != 'm')
+                    modes |= MODE_VOICE;
+            }
+        }
+    }
+    return modes;
+}
+
 /* Welcome to my worst nightmare. Warning: Read (or modify)
    the code below at your own risk. */
 static int
@@ -9385,16 +9462,7 @@ handle_join(struct modeNode *mNode, UNUSED_ARG(void *extra))
         timeq_add(now + chanserv_conf.adjust_delay, chanserv_adjust_limit, cData);
     }
 
-    /* Give automodes exept during join-floods */
-    if(!channel->join_flooded)
-    {
-        if(cData->chOpts[chAutomode] == 'v')
-            modes |= MODE_VOICE;
-        else if(cData->chOpts[chAutomode] == 'h')
-            modes |= MODE_HALFOP;
-        else if(cData->chOpts[chAutomode] == 'o')
-            modes |= MODE_CHANOP;
-    }
+    modes = chanserv_join_modes(channel, user, uData);
 
     greeting = cData->greeting;
     if(user->handle_info)
@@ -9417,20 +9485,6 @@ handle_join(struct modeNode *mNode, UNUSED_ARG(void *extra))
 /*        uData = GetTrueChannelAccess(cData, handle); */
         if(uData && !IsUserSuspended(uData))
         {
-            /* non users getting automodes are handled above. */
-            if(IsUserAutoOp(uData) && cData->chOpts[chAutomode] != 'n')
-            {
-                /* just op everyone with access */
-                if(uData->access >= UL_PEON && cData->chOpts[chAutomode] == 'l')
-                    modes |= MODE_VOICE;
-                /* or do their access level */
-                else if(uData->access >= UL_OP )
-                    modes |= MODE_CHANOP;
-                else if(uData->access >= UL_HALFOP )
-                    modes |= MODE_HALFOP;
-                else if(uData->access >= UL_PEON && cData->chOpts[chAutomode] != 'm')
-                    modes |= MODE_VOICE;
-            }
             if(uData->access >= UL_PRESENT)
                 cData->visited = now;
             if(cData->user_greeting)
@@ -9958,6 +10012,77 @@ handle_server_del(UNUSED_ARG(struct server *server), UNUSED_ARG(void *extra))
         cData->net_ts = 0;
 }
 
+/* Forget a registration's chanserv_burst_line() marks and its members'
+ * burst_arrival. */
+static void
+chanserv_burst_marks_clear(struct chanData *cData)
+{
+    struct chanNode *channel = cData->channel;
+    unsigned int ii;
+
+    for(ii = 0; ii < channel->members.used; ++ii)
+        channel->members.list[ii]->burst_arrival = 0;
+    cData->burst_seen = 0;
+    cData->burst_status = 0;
+}
+
+/* At an end of burst (not our uplink's), for a registration X3 has
+ * re-dated that BURST lines reached: if no member on those lines carried
+ * a status, the server that sent them held the newer channel and lost to
+ * the re-dated one, deopping its members (see chanserv_redated()).  Every
+ * member those lines added that holds no status now, and is not a
+ * service, gets what a join gives it (chanserv_join_modes()), in ONE
+ * change -- mod_chanmode_announce() puts at most six to a MODE line --
+ * stamped with the channel's current timestamp.  Nobody's status is taken
+ * away.  Not for a suspended registration (ChanServ is out of the
+ * channel).  The marks are cleared either way.
+ *
+ * Limits: a channel X3 has not re-dated since it started is never touched
+ * here.  After a re-date, an ordinary relink of a server all of whose
+ * members in the channel hold no status gives those with access their
+ * automode too.  Servers that end their bursts together are judged
+ * together, which errs toward doing nothing. */
+static void
+chanserv_redate_status(struct chanData *cData)
+{
+    struct chanNode *channel = cData->channel;
+    struct mod_chanmode *change;
+    unsigned int ii, argc = 0;
+
+    if(chanserv && !IsSuspended(cData) && cData->burst_seen && !cData->burst_status
+       && channel->members.used)
+    {
+        change = mod_chanmode_alloc(channel->members.used);
+        for(ii = 0; ii < channel->members.used; ++ii)
+        {
+            struct modeNode *mn = channel->members.list[ii];
+            struct userData *uData = NULL;
+            long modes;
+
+            if(!mn->burst_arrival
+               || (mn->modes & (MODE_CHANOP | MODE_HALFOP | MODE_VOICE))
+               || IsService(mn->user))
+                continue;
+            if(mn->user->handle_info)
+                uData = GetTrueChannelAccess(cData, mn->user->handle_info);
+            if(!(modes = chanserv_join_modes(channel, mn->user, uData)))
+                continue;
+            change->args[argc].mode = modes;
+            change->args[argc].u.member = mn;
+            argc++;
+        }
+        change->argc = argc;
+        if(argc)
+        {
+            log_module(CS_LOG, LOG_INFO, "Channel %s: a linking server's members arrived without status after the re-date to %lu; giving %u member(s) their automode.",
+                       channel->name, (unsigned long)channel->timestamp, argc);
+            mod_chanmode_announce(chanserv, channel, change);
+        }
+        mod_chanmode_free(change);
+    }
+    chanserv_burst_marks_clear(cData);
+}
+
 static int
 handle_server_link(struct server *server, UNUSED_ARG(void *extra))
 {
@@ -9968,6 +10093,13 @@ handle_server_link(struct server *server, UNUSED_ARG(void *extra))
 
     for(cData = channelList; cData; cData = cData->next)
     {
+        /* Members a server brought into a channel X3 re-dated: judged at
+         * its end of burst; at our own link's, forgotten (X3's link gives
+         * nobody a status; cmd_burst() marks nothing during it). */
+        if(settled)
+            chanserv_burst_marks_clear(cData);
+        else if(cData->burst_seen)
+            chanserv_redate_status(cData);
         /* A burst has ended: a later line at the timestamp we answered is
          * no longer part of it. */
         cData->net_ts = 0;

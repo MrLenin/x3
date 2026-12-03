@@ -98,6 +98,9 @@ struct chanData
     time_t              channel_ts; /* the channel's timestamp, kept for the registration's life; saved; 0 = not captured */
     time_t              net_ts; /* the newer timestamp of a BURST X3 has answered (re-dated or adopted); cleared at any end of burst; not saved */
     time_t              markersRestored; /* last chanserv_markers_changed() put-back; not saved */
+    time_t              redated_at; /* when X3 last re-dated the channel by a MODE (chanserv_redated()); 0 = not since X3 started; not saved */
+    unsigned int        burst_seen : 1; /* a BURST line reached the channel after a re-date (chanserv_burst_line()); not saved */
+    unsigned int        burst_status : 1; /* ...and some member on such a line carried op, halfop or voice; not saved */
 
     char		*topic;
     char		*greeting;
@@ -290,5 +293,14 @@ enum chanserv_burst_act chanserv_burst_ts(struct chanNode *channel, time_t line_
  * timestamp (which the node holds again), carrying the markers our copy
  * lacks and ChanServ's op. */
 void chanserv_burst_redate(struct chanNode *channel);
+/* X3 has just re-dated `channel' (a registered one) by a MODE: sets
+ * redated_at.  Not called where the registration took the network's
+ * timestamp instead. */
+void chanserv_redated(struct chanNode *channel);
+/* cmd_burst, after the members of a BURST line for a registered channel X3
+ * has re-dated (redated_at set; not during X3's own link): the line is
+ * noted, and `any_status' = some member on it carried op, halfop or voice.
+ * Judged at the next end of burst. */
+void chanserv_burst_line(struct chanNode *channel, int any_status);
 
 #endif
