@@ -270,5 +270,8 @@ void chanserv_markers_changed(struct chanNode *channel, const char *source);
  * a registration with a saved timestamp takes it, and ChanServ is opped
  * again if it is a member without ops (not while suspended). */
 void chanserv_ts_followed(struct chanNode *channel);
+/* Logs (ChanServ's log) that a CREATE younger than our copy found a
+ * registered channel empty and the registration keeps its timestamp. */
+void chanserv_ts_kept(struct chanNode *channel, time_t line_ts);
 
 #endif

@@ -1474,7 +1474,11 @@ chanserv_set_channel_ts(struct chanData *cData, time_t ts)
  * this one, stamped with the old one, may have been bounced: whatever took
  * ChanServ's op away, it is given back here, now stamped with the
  * network's timestamp -- unless the registration is suspended (ChanServ is
- * out of the channel then) or ChanServ is not in the channel. */
+ * out of the channel then) or ChanServ is not in the channel.  The bounce
+ * that took the op took the mode lock with it, so the lock is announced
+ * again after the op, as handle_new_channel() does.  A node without a
+ * timestamp (a line whose timestamp did not parse) is not followed: 0
+ * would read as "not set" and stop the following. */
 void
 chanserv_ts_followed(struct chanNode *channel)
 {
@@ -1482,25 +1486,34 @@ chanserv_ts_followed(struct chanNode *channel)
     struct modeNode *mn;
     struct mod_chanmode change;
 
-    if(!channel || !(cData = channel->channel_info) || !cData->channel_ts)
+    if(!channel || !(cData = channel->channel_info) || !cData->channel_ts
+       || channel->timestamp <= 0)
         return;
-    if(cData->channel_ts != channel->timestamp)
-    {
-        log_module(CS_LOG, LOG_INFO, "Channel %s: following the network's timestamp %lu -> %lu.",
-                   channel->name, (unsigned long)cData->channel_ts, (unsigned long)channel->timestamp);
-        chanserv_set_channel_ts(cData, channel->timestamp);
-    }
+    /* Logs the old and the new timestamp. */
+    chanserv_set_channel_ts(cData, channel->timestamp);
     if(!chanserv || IsSuspended(cData))
         return;
     if(!(mn = GetUserMode(channel, chanserv)) || (mn->modes & MODE_CHANOP))
         return;
-    log_module(CS_LOG, LOG_INFO, "Channel %s: ChanServ is not opped after the timestamp change; opping it (timestamp %lu).",
+    log_module(CS_LOG, LOG_INFO, "Channel %s: ChanServ is not opped after the timestamp change; opping it and announcing the mode lock (timestamp %lu).",
                channel->name, (unsigned long)channel->timestamp);
     mod_chanmode_init(&change);
     change.argc = 1;
     change.args[0].mode = MODE_CHANOP;
     change.args[0].u.member = mn;
     mod_chanmode_announce(chanserv, channel, &change);
+    if(cData->modes.modes_set || cData->modes.modes_clear)
+        mod_chanmode_announce(chanserv, channel, &cData->modes);
+}
+
+/* A CREATE younger than our copy is the first member of a registered
+ * channel we held empty: a channel made anew, which keeps the
+ * registration's timestamp; handle_join()'s marker re-dates it. */
+void
+chanserv_ts_kept(struct chanNode *channel, time_t line_ts)
+{
+    log_module(CS_LOG, LOG_INFO, "Channel %s: created anew at %lu; keeping the registration's timestamp %lu (the marker re-dates it).",
+               channel->name, (unsigned long)line_ts, (unsigned long)channel->timestamp);
 }
 
 static struct userData*
@@ -9834,7 +9847,8 @@ handle_server_link(struct server *server, UNUSED_ARG(void *extra))
          * crash lost) takes the channel's timestamp now; so does one whose
          * channel holds another timestamp now (the uplink's burst set it,
          * or the channel was absent and is created at our start time). */
-        if(settled && cData->channel_ts != cData->channel->timestamp)
+        if(settled && cData->channel->timestamp > 0
+           && cData->channel_ts != cData->channel->timestamp)
             chanserv_set_channel_ts(cData, cData->channel->timestamp);
         if(!IsSuspended(cData))
             cData->may_opchan = 1;

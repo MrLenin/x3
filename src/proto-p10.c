@@ -1616,6 +1616,63 @@ struct create_desc {
     int stamped;    /* the line carried `when' (else it is our `now') */
 };
 
+/* A JOIN older than our copy of a registered channel: every server it
+ * reached wiped the channel (ms_join()) -- every mode but +z, the limit and
+ * the keys, and every member's op, halfop and voice -- but kept its bans,
+ * its exceptions and its topic, and no server was told.  Our copy is
+ * replaced through AddChannel(), whose wipeout_channel() is a BURST's
+ * wipe-out: it keeps the members' status and drops the lists and the
+ * topic.  So make our copy match the JOIN's wipe here, around it:
+ * - every member but our own services loses op, halfop and voice now (our
+ *   services keep theirs in our copy, for wipeout_channel() to re-op them
+ *   on the network, with the modes, as for any wipe-out);
+ * - the bans and exceptions are set aside for the call and put back, with
+ *   anything the call left in the stand-in lists;
+ * - the topic is put back unless the new-channel hook set the
+ *   registration's default topic, which is then the network's too;
+ * - +z stays, as on the ircd.
+ * If wipeout_channel() itself comes to clear every member's status or to
+ * keep the lists and the topic, this does the same thing twice: no harm. */
+static void
+join_wipe(struct chanNode *chan, time_t when)
+{
+    struct banList bans = chan->banlist;
+    struct exemptList exempts = chan->exemptlist;
+    char topic[TOPICLEN + 1], topic_nick[NICKLEN + 1];
+    time_t topic_time = chan->topic_time;
+    int persist = (chan->modes & MODE_PERSIST) != 0;
+    unsigned int nn;
+
+    safestrncpy(topic, chan->topic, sizeof(topic));
+    safestrncpy(topic_nick, chan->topic_nick, sizeof(topic_nick));
+    for (nn = 0; nn < chan->members.used; nn++) {
+        struct modeNode *mn = chan->members.list[nn];
+        if (!(IsService(mn->user) && IsLocal(mn->user)))
+            mn->modes &= ~(MODE_CHANOP | MODE_HALFOP | MODE_VOICE);
+    }
+    banList_init(&chan->banlist);
+    exemptList_init(&chan->exemptlist);
+
+    /* handle_new_channel() follows. */
+    AddChannel(chan->name, when, NULL, NULL, NULL);
+
+    for (nn = 0; nn < chan->banlist.used; nn++)
+        banList_append(&bans, chan->banlist.list[nn]);
+    banList_clean(&chan->banlist);
+    chan->banlist = bans;
+    for (nn = 0; nn < chan->exemptlist.used; nn++)
+        exemptList_append(&exempts, chan->exemptlist.list[nn]);
+    exemptList_clean(&chan->exemptlist);
+    chan->exemptlist = exempts;
+    if (!chan->topic_time && topic_time) {
+        safestrncpy(chan->topic, topic, sizeof(chan->topic));
+        safestrncpy(chan->topic_nick, topic_nick, sizeof(chan->topic_nick));
+        chan->topic_time = topic_time;
+    }
+    if (persist)
+        chan->modes |= MODE_PERSIST;
+}
+
 /* A JOIN or CREATE for a channel we know.  For a registered channel the
  * line's timestamp counts: it is the one the sending server holds.
  * - OLDER than ours: the network took it.  A CREATE re-stamps the channel
@@ -1645,13 +1702,11 @@ join_helper(struct chanNode *chan, void *data)
                 chan->timestamp = cd->when;
                 chanserv_ts_followed(chan);
             } else {
-                /* handle_new_channel() follows. */
-                AddChannel(chan->name, cd->when, NULL, NULL, NULL);
+                join_wipe(chan, cd->when);
             }
         } else if (cd->when > chan->timestamp && !chan->members.used) {
             if (cd->create) {
-                log_module(MAIN_LOG, LOG_INFO, "CREATE %s at %lu as its first member: it keeps %lu.",
-                           chan->name, (unsigned long)cd->when, (unsigned long)chan->timestamp);
+                chanserv_ts_kept(chan, cd->when);
             } else {
                 log_module(MAIN_LOG, LOG_INFO, "JOIN %s at %lu as its first member: taking it (was %lu).",
                            chan->name, (unsigned long)cd->when, (unsigned long)chan->timestamp);
